@@ -1,0 +1,241 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "app version",
+      "group": "meta",
+      "value": "0.0.1",
+      "source": "user request"
+    },
+    {
+      "name": "printer database entries",
+      "group": "database",
+      "value": 114,
+      "source": "app/src/profiles.rs::PrinterProfile::presets"
+    },
+    {
+      "name": "material database entries",
+      "group": "database",
+      "value": 155,
+      "source": "app/src/profiles.rs::FilamentProfile::presets"
+    },
+    {
+      "name": "appimage launcher decompiled entry",
+      "group": "binary",
+      "value": "0x520a / 0x54e2",
+      "source": "ev_3e0cf23e3ee8a9d099a4bbb33e247679230655ff3cab957693deac777396ae03"
+    },
+    {
+      "name": "target binary format",
+      "group": "binary",
+      "value": "ELF x86_64 Linux",
+      "source": "orca-slicer (t_28d272024125)"
+    },
+    {
+      "name": "rounded rectangle flow correction (pi/4 - 1)",
+      "group": "extrusion",
+      "value": -0.214601836603,
+      "source": "orca-slicer 0x238c9b0 (Slic3r::Flow::mm3_per_mm, .rodata 0x821bf8)"
+    },
+    {
+      "name": "rounded rectangle extrusion spacing factor (pi/4 - 1)",
+      "group": "extrusion",
+      "value": -0.21460183,
+      "source": "orca-slicer 0x238c5b0 (Slic3r::Flow::rounded_rectangle_extrusion_spacing, .rodata 0x821074)"
+    },
+    {
+      "name": "bridge flow area quarter factor",
+      "group": "extrusion",
+      "value": 0.25,
+      "source": "orca-slicer 0x238c9b0 (Slic3r::Flow::mm3_per_mm, .rodata 0x822e00)"
+    },
+    {
+      "name": "bridge extrusion spacing offset",
+      "group": "extrusion",
+      "value": 0.05,
+      "unit": "mm",
+      "source": "orca-slicer 0x238ca80 (Slic3r::Flow::bridge_extrusion_spacing, .rodata 0x822160)"
+    },
+    {
+      "name": "tree support branch radius function",
+      "group": "support",
+      "value": "0x2dab220",
+      "source": "orca-slicer 0x2dab220 (Slic3r::TreeSupport::calc_branch_radius) & 0x2dab280 (calc_radius)"
+    },
+    {
+      "name": "cooling layer slowdown function",
+      "group": "cooling",
+      "value": "0x2b7bf50",
+      "source": "ev_4586bfe00d099381af88c4c5ecaf291d3d73d8b371b6596352c897796f1a2abf"
+    },
+    {
+      "name": "elephant foot compensation function",
+      "group": "process",
+      "value": "0x2d248f0",
+      "source": "ev_87f1f50768c4b5921d2ba70b18cacdb614a47ebc03f94746ca12416a969c7fc5"
+    },
+    {
+      "name": "default build volume x",
+      "group": "printer",
+      "value": 256.0,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "default build volume y",
+      "group": "printer",
+      "value": 256.0,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "default build volume z",
+      "group": "printer",
+      "value": 256.0,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "default nozzle diameter",
+      "group": "printer",
+      "value": 0.4,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "default max acceleration",
+      "group": "printer",
+      "value": 10000.0,
+      "unit": "mm/s^2",
+      "estimated": true
+    },
+    {
+      "name": "default filament diameter",
+      "group": "filament",
+      "value": 1.75,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "pla nozzle temperature",
+      "group": "filament",
+      "value": 215.0,
+      "unit": "C",
+      "estimated": true
+    },
+    {
+      "name": "pla bed temperature",
+      "group": "filament",
+      "value": 60.0,
+      "unit": "C",
+      "estimated": true
+    },
+    {
+      "name": "pla flow ratio",
+      "group": "filament",
+      "value": 0.98,
+      "estimated": true
+    },
+    {
+      "name": "pla max volumetric speed",
+      "group": "filament",
+      "value": 21.0,
+      "unit": "mm^3/s",
+      "estimated": true
+    },
+    {
+      "name": "pla density",
+      "group": "filament",
+      "value": 1.24,
+      "unit": "g/cm^3",
+      "estimated": true
+    },
+    {
+      "name": "standard layer height",
+      "group": "process",
+      "value": 0.2,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "standard line width",
+      "group": "process",
+      "value": 0.42,
+      "unit": "mm",
+      "estimated": true
+    },
+    {
+      "name": "wall loops",
+      "group": "process",
+      "value": 3,
+      "estimated": true
+    },
+    {
+      "name": "top shell layers",
+      "group": "process",
+      "value": 4,
+      "estimated": true
+    },
+    {
+      "name": "bottom shell layers",
+      "group": "process",
+      "value": 4,
+      "estimated": true
+    },
+    {
+      "name": "sparse infill density",
+      "group": "process",
+      "value": 15.0,
+      "unit": "%",
+      "source": "ev_7c22562aeb333bcf628dd7a6c1fe6c8dd414ac68e31018717b7f79644b229ce3"
+    },
+    {
+      "name": "sparse infill pattern",
+      "group": "process",
+      "value": "Gyroid",
+      "estimated": true
+    },
+    {
+      "name": "outer wall speed",
+      "group": "speed",
+      "value": 120.0,
+      "unit": "mm/s",
+      "estimated": true
+    },
+    {
+      "name": "inner wall speed",
+      "group": "speed",
+      "value": 200.0,
+      "unit": "mm/s",
+      "estimated": true
+    },
+    {
+      "name": "infill speed",
+      "group": "speed",
+      "value": 250.0,
+      "unit": "mm/s",
+      "estimated": true
+    },
+    {
+      "name": "travel speed",
+      "group": "speed",
+      "value": 400.0,
+      "unit": "mm/s",
+      "estimated": true
+    },
+    {
+      "name": "overhang threshold angle",
+      "group": "support",
+      "value": 45.0,
+      "unit": "deg",
+      "source": "ev_aa23d0877aaf9fe47f6e28d221a2e6deec5993ff951b4a188b04a0b4a5756824"
+    },
+    {
+      "name": "retraction length",
+      "group": "retraction",
+      "value": 0.8,
+      "unit": "mm",
+      "estimated": true
+    }
+  ]
+}

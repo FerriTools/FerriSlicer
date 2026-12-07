@@ -1,0 +1,338 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.0.1)"
+        required: false
+        default: "0.0.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          else
+            VERSION="${{ inputs.version || '0.0.1' }}"
+            TAG="v${VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Linux (Binary, AppImage, Arch, Debian, RPM)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev \
+            rpm \
+            dpkg-dev \
+            zstd \
+            file \
+            curl
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized Linux release binary
+        run: cargo build --release --locked
+
+      - name: Package Linux standalone binary (.tar.gz)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p release-out "stage/ferrislicer-${VERSION}-linux-x86_64"
+          cp target/release/ferrislicer "stage/ferrislicer-${VERSION}-linux-x86_64/"
+          cp packaging/io.ferrislicer.app.desktop "stage/ferrislicer-${VERSION}-linux-x86_64/"
+          cp packaging/io.ferrislicer.app.svg "stage/ferrislicer-${VERSION}-linux-x86_64/"
+          cp README.md "stage/ferrislicer-${VERSION}-linux-x86_64/"
+          tar -C stage -czf "release-out/ferrislicer-${VERSION}-linux-x86_64.tar.gz" "ferrislicer-${VERSION}-linux-x86_64"
+
+      - name: Package Linux AppImage
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          install -Dm755 target/release/ferrislicer AppDir/usr/bin/ferrislicer
+          install -Dm644 packaging/io.ferrislicer.app.desktop AppDir/io.ferrislicer.app.desktop
+          install -Dm644 packaging/io.ferrislicer.app.desktop AppDir/usr/share/applications/io.ferrislicer.app.desktop
+          install -Dm644 packaging/io.ferrislicer.app.svg AppDir/io.ferrislicer.app.svg
+          install -Dm644 packaging/io.ferrislicer.app.svg AppDir/usr/share/icons/hicolor/scalable/apps/io.ferrislicer.app.svg
+          cat << 'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/ferrislicer" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          curl -fSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run AppDir \
+            "release-out/ferrislicer-${VERSION}-linux-x86_64.AppImage"
+
+      - name: Package Debian / Ubuntu (.deb)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          DEB_DIR="deb-pkg/ferrislicer_${VERSION}_amd64"
+          mkdir -p "${DEB_DIR}/DEBIAN" \
+                   "${DEB_DIR}/usr/bin" \
+                   "${DEB_DIR}/usr/share/applications" \
+                   "${DEB_DIR}/usr/share/icons/hicolor/scalable/apps" \
+                   "${DEB_DIR}/usr/share/doc/ferrislicer"
+          install -Dm755 target/release/ferrislicer "${DEB_DIR}/usr/bin/ferrislicer"
+          install -Dm644 packaging/io.ferrislicer.app.desktop "${DEB_DIR}/usr/share/applications/io.ferrislicer.app.desktop"
+          install -Dm644 packaging/io.ferrislicer.app.svg "${DEB_DIR}/usr/share/icons/hicolor/scalable/apps/io.ferrislicer.app.svg"
+          install -Dm644 README.md "${DEB_DIR}/usr/share/doc/ferrislicer/README.md"
+          cat << EOF > "${DEB_DIR}/DEBIAN/control"
+          Package: ferrislicer
+          Version: ${VERSION}
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libgcc-s1, libgtk-3-0, libxkbcommon0, libwayland-client0, libgl1
+          Maintainer: FerriSlicer Contributors
+          Description: Fast, memory-safe Rust 3D printing slicer
+           FerriSlicer is a parallel multi-threaded 3D slicer built in pure Rust
+           with organic tree supports, 114 printer profiles, and 155 materials.
+          EOF
+          dpkg-deb --root-owner-group --build "${DEB_DIR}" "release-out/ferrislicer_${VERSION}_amd64.deb"
+
+      - name: Package Fedora / RHEL / openSUSE (.rpm)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          RPM_TOP="${PWD}/rpmbuild"
+          mkdir -p "${RPM_TOP}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cat << EOF > "${RPM_TOP}/SPECS/ferrislicer.spec"
+          %global debug_package %{nil}
+          Name:           ferrislicer
+          Version:        ${VERSION}
+          Release:        1%{?dist}
+          Summary:        Fast, memory-safe Rust 3D printing slicer
+          License:        MIT
+          URL:            https://github.com/ferrislicer/ferrislicer
+
+          %description
+          FerriSlicer is a parallel multi-threaded 3D printing slicer written in pure Rust.
+
+          %install
+          install -Dm755 "${PWD}/target/release/ferrislicer" %{buildroot}%{_bindir}/ferrislicer
+          install -Dm644 "${PWD}/packaging/io.ferrislicer.app.desktop" %{buildroot}%{_datadir}/applications/io.ferrislicer.app.desktop
+          install -Dm644 "${PWD}/packaging/io.ferrislicer.app.svg" %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.ferrislicer.app.svg
+          install -Dm644 "${PWD}/README.md" %{buildroot}%{_docdir}/ferrislicer/README.md
+
+          %files
+          %{_bindir}/ferrislicer
+          %{_datadir}/applications/io.ferrislicer.app.desktop
+          %{_datadir}/icons/hicolor/scalable/apps/io.ferrislicer.app.svg
+          %{_docdir}/ferrislicer/README.md
+          EOF
+          rpmbuild --define "_topdir ${RPM_TOP}" --define "dist %{nil}" -bb "${RPM_TOP}/SPECS/ferrislicer.spec"
+          cp "${RPM_TOP}"/RPMS/x86_64/ferrislicer-*.rpm release-out/
+
+      - name: Package Arch Linux (.pkg.tar.zst)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ARCH_DIR="arch-pkg"
+          mkdir -p "${ARCH_DIR}/usr/bin" \
+                   "${ARCH_DIR}/usr/share/applications" \
+                   "${ARCH_DIR}/usr/share/icons/hicolor/scalable/apps" \
+                   "${ARCH_DIR}/usr/share/doc/ferrislicer"
+          install -Dm755 target/release/ferrislicer "${ARCH_DIR}/usr/bin/ferrislicer"
+          install -Dm644 packaging/io.ferrislicer.app.desktop "${ARCH_DIR}/usr/share/applications/io.ferrislicer.app.desktop"
+          install -Dm644 packaging/io.ferrislicer.app.svg "${ARCH_DIR}/usr/share/icons/hicolor/scalable/apps/io.ferrislicer.app.svg"
+          install -Dm644 README.md "${ARCH_DIR}/usr/share/doc/ferrislicer/README.md"
+          PKG_SIZE=$(du -sb "${ARCH_DIR}" | awk '{print $1}')
+          BUILD_DATE=$(date +%s)
+          cat << EOF > "${ARCH_DIR}/.PKGINFO"
+          pkgname = ferrislicer
+          pkgbase = ferrislicer
+          pkgver = ${VERSION}-1
+          pkgdesc = Fast, memory-safe Rust 3D printing slicer
+          url = https://github.com/ferrislicer/ferrislicer
+          builddate = ${BUILD_DATE}
+          packager = FerriSlicer CI
+          size = ${PKG_SIZE}
+          arch = x86_64
+          license = MIT
+          depend = gtk3
+          depend = libxkbcommon
+          depend = wayland
+          depend = mesa
+          depend = gcc-libs
+          depend = glibc
+          EOF
+          tar --zstd -C "${ARCH_DIR}" -cf "release-out/ferrislicer-${VERSION}-1-x86_64.pkg.tar.zst" .PKGINFO usr
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: release-out/*
+
+  build-windows:
+    name: Windows (x86_64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized Windows release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path "release-out", "stage/ferrislicer-$env:VERSION-windows-x86_64" | Out-Null
+          Copy-Item "target/release/ferrislicer.exe" "stage/ferrislicer-$env:VERSION-windows-x86_64/"
+          Copy-Item "README.md" "stage/ferrislicer-$env:VERSION-windows-x86_64/"
+          Compress-Archive -Path "stage/ferrislicer-$env:VERSION-windows-x86_64/*" `
+            -DestinationPath "release-out/ferrislicer-$env:VERSION-windows-x86_64.zip" -Force
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-out/*
+
+  build-macos:
+    name: macOS (Apple Silicon & Intel)
+    needs: prepare
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized macOS release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS .app bundle & .dmg
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p release-out "dmg-stage/FerriSlicer.app/Contents/MacOS" "dmg-stage/FerriSlicer.app/Contents/Resources"
+          cp "target/${TARGET}/release/ferrislicer" "dmg-stage/FerriSlicer.app/Contents/MacOS/ferrislicer"
+          chmod +x "dmg-stage/FerriSlicer.app/Contents/MacOS/ferrislicer"
+          cat << EOF > "dmg-stage/FerriSlicer.app/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>FerriSlicer</string>
+            <key>CFBundleDisplayName</key>
+            <string>FerriSlicer</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.ferrislicer.app</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>ferrislicer</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "FerriSlicer ${VERSION}" -srcfolder dmg-stage -ov -format UDZO \
+            "release-out/ferrislicer-${VERSION}-macos-${ARCH}.dmg"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: release-out/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-linux, build-windows, build-macos]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: all-artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "FerriSlicer ${{ needs.prepare.outputs.tag }}"
+          generate_release_notes: true
+          files: all-artifacts/*

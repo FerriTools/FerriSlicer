@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=FerriSlicer
+GenericName=3D Printing Slicer
+Comment=Fast, Memory-Safe Rust 3D Slicer
+Exec=ferrislicer %F
+Icon=io.ferrislicer.app
+Terminal=false
+Categories=Graphics;3DGraphics;Engineering;
+MimeType=model/stl;application/vnd.ms-package.3dmanufacturing-3dmodel+xml;model/obj;
+StartupWMClass=io.ferrislicer.app
+Keywords=3D;slicer;printing;STL;3MF;OBJ;G-code;Rust;

@@ -1,0 +1,14 @@
+# Rust build artifacts & release outputs
+/target/
+/dist/
+/shots/
+
+# Local test exports & temporary files
+*.gcode
+*.gco
+*.3mf.tmp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

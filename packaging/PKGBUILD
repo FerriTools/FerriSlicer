@@ -1,0 +1,25 @@
+# Maintainer: FerriSlicer Contributors
+pkgname=ferrislicer
+pkgver=0.0.1
+pkgrel=1
+pkgdesc="Fast, memory-safe Rust 3D printing slicer"
+arch=('x86_64')
+url="https://github.com/ferrislicer/ferrislicer"
+license=('MIT')
+depends=('gtk3' 'libxkbcommon' 'wayland' 'mesa' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'pkgconf')
+
+build() {
+  cd "$startdir/.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/ferrislicer" "$pkgdir/usr/bin/ferrislicer"
+  install -Dm644 "packaging/io.ferrislicer.app.desktop" "$pkgdir/usr/share/applications/io.ferrislicer.app.desktop"
+  install -Dm644 "packaging/io.ferrislicer.app.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.ferrislicer.app.svg"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/ferrislicer/README.md"
+}
