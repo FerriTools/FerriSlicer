@@ -19,7 +19,7 @@
 <body>
   <header class="site-header">
     <div class="container nav-inner">
-      <a href="#" class="brand" aria-label="FerriSlicer Inicio">
+      <a href="#" class="brand" aria-label="FerriSlicer">
         <svg class="brand-logo" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
           <rect width="32" height="32" rx="8" fill="#1d4ed8"/>
           <polygon points="16,5 26,10.5 16,16 6,10.5" fill="#60a5fa"/>
@@ -31,19 +31,24 @@
       </a>
 
       <nav class="nav-links" aria-label="Navegación principal">
-        <a href="#caracteristicas">Características</a>
-        <a href="#capturas">Capturas</a>
-        <a href="#rendimiento">Rendimiento</a>
-        <a href="#ecosistema">Impresoras y Materiales</a>
-        <a href="#empezar">Empezar</a>
+        <a href="#caracteristicas" data-i18n="nav.features">Características</a>
+        <a href="#capturas" data-i18n="nav.screenshots">Capturas</a>
+        <a href="#rendimiento" data-i18n="nav.performance">Rendimiento</a>
+        <a href="#ecosistema" data-i18n="nav.ecosystem">Impresoras y Materiales</a>
+        <a href="#empezar" data-i18n="nav.start">Empezar</a>
       </nav>
 
       <div class="nav-actions">
-        <button type="button" id="theme-toggle" class="icon-btn" aria-label="Cambiar tema visual" title="Cambiar tema (Sistema / Oscuro / Claro)">
+        <div class="lang-switcher" role="group" aria-label="Idioma / Language">
+          <button type="button" class="lang-btn active" data-lang="es" aria-pressed="true">ES</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+          <button type="button" class="lang-btn" data-lang="ca" aria-pressed="false">CA</button>
+        </div>
+        <button type="button" id="theme-toggle" class="icon-btn" aria-label="Cambiar tema visual" title="Auto / Dark / Light">
           <span id="theme-icon" aria-hidden="true">◐</span>
           <span id="theme-label" class="theme-label">Auto</span>
         </button>
-        <a href="#empezar" class="btn btn-primary btn-sm">Probar ahora</a>
+        <a href="#empezar" class="btn btn-primary btn-sm" data-i18n="nav.try">Probar ahora</a>
       </div>
     </div>
   </header>
@@ -56,31 +61,31 @@
         <div class="hero-copy reveal">
           <div class="eyebrow-badge">
             <span class="dot"></span>
-            100% Rust nativo • Seguro en memoria • Multi-hilo con Rayon
+            <span data-i18n="hero.badge">100% Rust nativo • Seguro en memoria • Multi-hilo con Rayon</span>
           </div>
-          <h1>Lamina tus modelos 3D en <span class="gradient-text">milisegundos</span>, sin bloqueos.</h1>
-          <p class="hero-lead">
+          <h1 data-i18n-html="hero.title">Lamina tus modelos 3D en <span class="gradient-text">milisegundos</span>, sin bloqueos.</h1>
+          <p class="hero-lead" data-i18n-html="hero.lead">
             <strong>FerriSlicer</strong> combina un motor paralelo en Rust, renderizado híbrido GPU + Z-buffer exacto, soportes árbol orgánicos sin colisiones y una interfaz limpia de ingeniería lista para imprimir a la primera.
           </p>
           <div class="hero-cta">
-            <a href="#capturas" class="btn btn-primary">Ver capturas reales</a>
-            <a href="#empezar" class="btn btn-secondary">Comandos y CLI</a>
+            <a href="#capturas" class="btn btn-primary" data-i18n="hero.ctaShots">Ver capturas reales</a>
+            <a href="#empezar" class="btn btn-secondary" data-i18n="hero.ctaCli">Comandos y CLI</a>
           </div>
           <dl class="hero-metrics">
             <div>
-              <dt>Laminado 243 capas</dt>
+              <dt data-i18n="metrics.slice">Laminado 243 capas</dt>
               <dd>3.6 ms</dd>
             </div>
             <div>
-              <dt>Impresoras 3D</dt>
+              <dt data-i18n="metrics.printers">Impresoras 3D</dt>
               <dd>114</dd>
             </div>
             <div>
-              <dt>Filamentos</dt>
+              <dt data-i18n="metrics.filaments">Filamentos</dt>
               <dd>155</dd>
             </div>
             <div>
-              <dt>Parámetros</dt>
+              <dt data-i18n="metrics.params">Parámetros</dt>
               <dd>90+</dd>
             </div>
           </dl>
@@ -88,23 +93,15 @@
 
         <div class="hero-showcase reveal">
           <div class="showcase-tabs" role="tablist" aria-label="Vistas de FerriSlicer">
-            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-shot="assets/shot-preview.png" data-caption="Vista Preview con soportes árbol orgánicos, oclusión Z-buffer real, deslizador de capas e inspector de G-code.">
-              Preview 3D
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="assets/shot-prepare.png" data-caption="Vista Prepare con reglas milimétricas laterales, cartel frontal de impresora, Auto-Orient y auditoría de malla.">
-              Prepare + Reglas
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="assets/shot-start.png" data-caption="Pantalla de inicio limpia con historial reciente y 6 modelos de calibración renderizados en 3D en vivo.">
-              Inicio
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="assets/shot-light.png" data-caption="Tema Claro de ingeniería CAD con alto contraste y barra de ventana unificada.">
-              Tema Claro
-            </button>
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-shot-index="2" data-i18n="tabs.preview">Preview 3D</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot-index="1" data-i18n="tabs.prepare">Prepare + Reglas</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot-index="0" data-i18n="tabs.start">Inicio</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot-index="3" data-i18n="tabs.light">Tema Claro</button>
           </div>
           <figure class="showcase-frame">
             <button type="button" class="shot-zoom-trigger" id="hero-zoom-btn" aria-label="Ampliar captura de pantalla">
-              <img id="hero-shot-img" src="assets/shot-preview.png" alt="Captura real de FerriSlicer mostrando la vista previa de trayectorias y soportes árbol" width="1792" height="1120" fetchpriority="high">
-              <span class="zoom-hint">Clic para ampliar</span>
+              <img id="hero-shot-img" src="assets/shot-preview.png" alt="FerriSlicer Preview" width="1792" height="1120" fetchpriority="high">
+              <span class="zoom-hint" data-i18n="hero.zoomHint">Clic para ampliar</span>
             </button>
             <figcaption id="hero-shot-caption">
               Vista Preview con soportes árbol orgánicos, oclusión Z-buffer real, deslizador de capas e inspector de G-code.
@@ -118,60 +115,60 @@
     <section id="caracteristicas" class="section">
       <div class="container">
         <div class="section-head reveal">
-          <span class="section-tag">Arquitectura moderna</span>
-          <h2>Todo lo que necesitas para laminar con precisión</h2>
-          <p>Diseñado desde cero en Rust para eliminar cierres inesperados, congelaciones de interfaz y configuraciones confusas.</p>
+          <span class="section-tag" data-i18n="feat.tag">Arquitectura moderna</span>
+          <h2 data-i18n="feat.title">Todo lo que necesitas para laminar con precisión</h2>
+          <p data-i18n="feat.sub">Diseñado desde cero en Rust para eliminar cierres inesperados, congelaciones de interfaz y configuraciones confusas.</p>
         </div>
 
         <div class="bento-grid">
           <article class="bento-card bento-wide reveal">
             <div class="card-icon">⚡</div>
-            <h3>Laminado paralelo asíncrono sin congelaciones</h3>
-            <p>
+            <h3 data-i18n="feat.f1.title">Laminado paralelo asíncrono sin congelaciones</h3>
+            <p data-i18n-html="feat.f1.desc">
               Cada capa se procesa en paralelo en todos los núcleos de tu CPU mediante <strong>Rayon</strong> en un hilo secundario. Mientras lamina, la interfaz sigue fluida con barra de progreso en tiempo real y botón de cancelación instantánea.
             </p>
             <ul class="pill-list">
-              <li>Progreso capa a capa</li>
-              <li>Cancelación inmediata</li>
-              <li>Fórmulas reales de extrusión redondeada</li>
+              <li data-i18n="feat.f1.p1">Progreso capa a capa</li>
+              <li data-i18n="feat.f1.p2">Cancelación inmediata</li>
+              <li data-i18n="feat.f1.p3">Fórmulas reales de extrusión redondeada</li>
             </ul>
           </article>
 
           <article class="bento-card reveal">
             <div class="card-icon">🌳</div>
-            <h3>Soportes Árbol Orgánicos inteligentes</h3>
-            <p>
+            <h3 data-i18n="feat.f2.title">Soportes Árbol Orgánicos inteligentes</h3>
+            <p data-i18n="feat.f2.desc">
               Detecta voladizos reales triángulo a triángulo, rodea la pieza sin atravesar paredes y crea techos de interfaz densos para retirarlos limpiamente.
             </p>
           </article>
 
           <article class="bento-card reveal">
             <div class="card-icon">🧭</div>
-            <h3>Auto-Orient y recolocación en un clic</h3>
-            <p>
-              Evalúa automáticamente las caras de apoyo de tu pieza para maximizar la adhesión en cama, minimizar soportes y centrarla dentro del plato.
+            <h3 data-i18n="feat.f3.title">Auto-Orient y recolocación en un clic</h3>
+            <p data-i18n="feat.f3.desc">
+              Evalúa automáticamente la estabilidad física y las caras de apoyo de tu pieza para maximizar la adhesión en cama, minimizar soportes y centrarla en el plato.
             </p>
           </article>
 
           <article class="bento-card reveal">
             <div class="card-icon">🖥️</div>
-            <h3>Motor 3D híbrido GPU + Z-Buffer exacto</h3>
-            <p>
+            <h3 data-i18n="feat.f4.title">Motor 3D híbrido GPU + Z-Buffer exacto</h3>
+            <p data-i18n="feat.f4.desc">
               Al rotar o hacer zoom renderiza directamente en GPU a máxima fluidez; al soltar el ratón fija una vista Z-buffer exacta sin agujeros en STLs complejos.
             </p>
           </article>
 
           <article class="bento-card bento-wide reveal">
             <div class="card-icon">🎯</div>
-            <h3>Suite de calibración y 90+ parámetros de proceso</h3>
-            <p>
-              Genera en segundos torres de temperatura, pruebas de flujo, Pressure Advance, retracción y velocidad volumétrica máxima. Incluye buscador en vivo de ajustes, botón <strong>Best Defaults</strong> y <strong>Reset</strong> por material.
+            <h3 data-i18n="feat.f5.title">Suite de calibración, G-code nativo y 90+ parámetros</h3>
+            <p data-i18n-html="feat.f5.desc">
+              Genera torres de temperatura, flujo, Pressure Advance, retracción y velocidad volumétrica. Exporta G-code con <strong>miniaturas PNG incrustadas</strong>, G-code personalizado de inicio/fin/primera capa, favoritos y <strong>Reset</strong> por material.
             </p>
             <ul class="pill-list">
               <li>Arachne &amp; Scarf Seam</li>
               <li>Gyroid / Cubic / Honeycomb</li>
               <li>Klipper • Marlin • Bambu</li>
-              <li>Reglas laterales en mm</li>
+              <li data-i18n="feat.f5.p4">Reglas laterales en mm</li>
             </ul>
           </article>
         </div>
@@ -182,49 +179,49 @@
     <section id="capturas" class="section section-alt">
       <div class="container">
         <div class="section-head reveal">
-          <span class="section-tag">Capturas reales de la aplicación</span>
-          <h2>Un espacio de trabajo limpio, técnico y sin distracciones</h2>
-          <p>Haz clic en cualquier captura para inspeccionar cada detalle a pantalla completa.</p>
+          <span class="section-tag" data-i18n="gal.tag">Capturas reales de la aplicación</span>
+          <h2 data-i18n="gal.title">Un espacio de trabajo limpio, técnico y sin distracciones</h2>
+          <p data-i18n="gal.sub">Haz clic en cualquier captura para inspeccionar cada detalle a pantalla completa.</p>
         </div>
 
         <div class="gallery-grid">
           <figure class="gallery-card reveal">
             <button type="button" class="gallery-btn" data-lightbox-index="0" aria-label="Ver captura Pantalla de Inicio">
-              <img src="assets/shot-start.png" alt="Pantalla de inicio de FerriSlicer con modelos de calibración 3D" loading="lazy" width="1792" height="1120">
+              <img src="assets/shot-start.png" alt="FerriSlicer Start Screen" loading="lazy" width="1792" height="1120">
             </button>
             <figcaption>
-              <strong>Pantalla de inicio inteligente</strong>
-              <span>Acceso rápido a abrir archivos STL/3MF/OBJ, historial reciente y 6 piezas de calibración listas para probar.</span>
+              <strong data-i18n="gal.g0.title">Pantalla de inicio inteligente</strong>
+              <span data-i18n="gal.g0.desc">Acceso rápido a abrir archivos STL/3MF/OBJ, historial reciente y 6 piezas de calibración listas para probar.</span>
             </figcaption>
           </figure>
 
           <figure class="gallery-card reveal">
             <button type="button" class="gallery-btn" data-lightbox-index="1" aria-label="Ver captura Vista Prepare">
-              <img src="assets/shot-prepare.png" alt="Vista Prepare de FerriSlicer con reglas laterales y Auto-Orient" loading="lazy" width="1792" height="1120">
+              <img src="assets/shot-prepare.png" alt="FerriSlicer Prepare View" loading="lazy" width="1792" height="1120">
             </button>
             <figcaption>
-              <strong>Prepare con reglas y Auto-Orient</strong>
-              <span>Cartel frontal con tu impresora y nombre de plato, reglas milimétricas activables y auditoría de malla en tiempo real.</span>
+              <strong data-i18n="gal.g1.title">Prepare con reglas, favoritos y Auto-Orient</strong>
+              <span data-i18n="gal.g1.desc">Cartel frontal con tu impresora y nombre de plato, reglas milimétricas activables, ajustes de máquina y auditoría de malla.</span>
             </figcaption>
           </figure>
 
           <figure class="gallery-card reveal">
             <button type="button" class="gallery-btn" data-lightbox-index="2" aria-label="Ver captura Vista Preview">
-              <img src="assets/shot-preview.png" alt="Vista Preview de FerriSlicer con trayectorias y soportes árbol" loading="lazy" width="1792" height="1120">
+              <img src="assets/shot-preview.png" alt="FerriSlicer Preview View" loading="lazy" width="1792" height="1120">
             </button>
             <figcaption>
-              <strong>Preview con soportes árbol y G-code</strong>
-              <span>Desglose por tipo de línea, flujo volumétrico y velocidad, cabezal animado e inspector de G-code en vivo.</span>
+              <strong data-i18n="gal.g2.title">Preview con soportes árbol y G-code</strong>
+              <span data-i18n="gal.g2.desc">Desglose por tipo de línea, flujo volumétrico y velocidad, cabezal animado e inspector de G-code en vivo.</span>
             </figcaption>
           </figure>
 
           <figure class="gallery-card reveal">
             <button type="button" class="gallery-btn" data-lightbox-index="3" aria-label="Ver captura Tema Claro CAD">
-              <img src="assets/shot-light.png" alt="FerriSlicer en tema claro CAD" loading="lazy" width="1792" height="1120">
+              <img src="assets/shot-light.png" alt="FerriSlicer Light Theme" loading="lazy" width="1792" height="1120">
             </button>
             <figcaption>
-              <strong>Tema Claro y Oscuro desacoplados</strong>
-              <span>Cambia entre Solid Dark y Solid Light o personaliza el fondo del visor 3D independientemente de la interfaz.</span>
+              <strong data-i18n="gal.g3.title">Tema Claro y Oscuro desacoplados</strong>
+              <span data-i18n="gal.g3.desc">Cambia entre Solid Dark y Solid Light o personaliza el fondo del visor 3D independientemente de la interfaz.</span>
             </figcaption>
           </figure>
         </div>
@@ -235,45 +232,45 @@
     <section id="rendimiento" class="section">
       <div class="container perf-grid">
         <div class="perf-copy reveal">
-          <span class="section-tag">Velocidad y seguridad</span>
-          <h2>Diseñado en Rust para ser rápido y predecible</h2>
-          <p>
+          <span class="section-tag" data-i18n="perf.tag">Velocidad y seguridad</span>
+          <h2 data-i18n="perf.title">Diseñado en Rust para ser rápido y predecible</h2>
+          <p data-i18n="perf.desc">
             Sin recolección de basura, sin corrupciones de memoria al abrir archivos STL/3MF dañados y con paralelismo real por capa. FerriSlicer incluye además un modo CLI headless para automatizar laminados desde scripts.
           </p>
           <div class="check-list">
-            <div>✓ Carga segura de STL (binario y ASCII), 3MF y OBJ con comprobación de límites</div>
-            <div>✓ Reparación automática de normales y apoyo a cama Z = 0</div>
-            <div>✓ Física de extrusión con sección redondeada <code>(w + (π/4 − 1)·h)·h</code></div>
-            <div>✓ Binario nativo ligero y sin dependencias externas pesadas</div>
+            <div data-i18n="perf.c1">✓ Carga segura de STL (binario y ASCII), 3MF y OBJ con comprobación de límites</div>
+            <div data-i18n="perf.c2">✓ Reparación automática de normales y apoyo a cama Z = 0</div>
+            <div data-i18n-html="perf.c3">✓ Física de extrusión con sección redondeada <code>(w + (π/4 − 1)·h)·h</code></div>
+            <div data-i18n="perf.c4">✓ Binario nativo ligero para Linux, Windows y macOS</div>
           </div>
         </div>
 
         <div class="perf-bars reveal">
           <div class="metric-card">
             <div class="metric-top">
-              <span>Laminado paralelo (243 capas, barco benchmark)</span>
+              <span data-i18n="perf.m1.label">Laminado paralelo (243 capas, barco benchmark)</span>
               <strong>3.6 ms</strong>
             </div>
             <div class="bar-track"><div class="bar-fill" style="--w: 94%"></div></div>
-            <small>16 hilos con Rayon • Cálculo simultáneo de paredes, relleno Gyroid y soportes árbol</small>
+            <small data-i18n="perf.m1.note">16 hilos con Rayon • Cálculo simultáneo de paredes, relleno Gyroid y soportes árbol</small>
           </div>
 
           <div class="metric-card">
             <div class="metric-top">
-              <span>Vista 3D en reposo (caché Z-buffer)</span>
+              <span data-i18n="perf.m2.label">Vista 3D en reposo (caché Z-buffer)</span>
               <strong>0.0 ms</strong>
             </div>
             <div class="bar-track"><div class="bar-fill accent-2" style="--w: 100%"></div></div>
-            <small>Reutiliza textura exacta sin recalcular hasta que mueves cámara o capas</small>
+            <small data-i18n="perf.m2.note">Reutiliza textura exacta sin recalcular hasta que mueves cámara o capas</small>
           </div>
 
           <div class="metric-card">
             <div class="metric-top">
-              <span>Seguridad de memoria en carga de mallas</span>
+              <span data-i18n="perf.m3.label">Seguridad de memoria en carga de mallas</span>
               <strong>100% Safe Rust</strong>
             </div>
             <div class="bar-track"><div class="bar-fill accent-3" style="--w: 100%"></div></div>
-            <small>Sin desbordamientos de búfer ni punteros nulos en archivos corruptos</small>
+            <small data-i18n="perf.m3.note">Sin desbordamientos de búfer ni punteros nulos en archivos corruptos</small>
           </div>
         </div>
       </div>
@@ -283,20 +280,20 @@
     <section id="ecosistema" class="section section-alt">
       <div class="container">
         <div class="section-head reveal">
-          <span class="section-tag">Bases de datos integradas</span>
-          <h2>114 impresoras y 155 materiales listos para usar</h2>
-          <p>Explora una muestra interactiva del catálogo integrado en FerriSlicer (con buscador fijo en los desplegables y botón de Reset de fábrica por material).</p>
+          <span class="section-tag" data-i18n="eco.tag">Bases de datos integradas</span>
+          <h2 data-i18n="eco.title">114 impresoras y 155 materiales listos para usar</h2>
+          <p data-i18n="eco.sub">Explora una muestra interactiva del catálogo integrado en FerriSlicer (con buscador fijo en los desplegables, favoritos persistentes y botón de Reset de fábrica por material).</p>
         </div>
 
         <div class="explorer-box reveal">
           <div class="explorer-controls">
             <div class="segmented" role="tablist" aria-label="Tipo de base de datos">
-              <button type="button" class="seg-btn active" data-db="printers" aria-selected="true">Impresoras (114)</button>
-              <button type="button" class="seg-btn" data-db="filaments" aria-selected="false">Materiales (155)</button>
+              <button type="button" class="seg-btn active" data-db="printers" aria-selected="true" data-i18n="eco.tabPrinters">Impresoras (114)</button>
+              <button type="button" class="seg-btn" data-db="filaments" aria-selected="false" data-i18n="eco.tabFilaments">Materiales (155)</button>
             </div>
             <label class="search-field">
-              <span class="sr-only">Buscar impresora o material</span>
-              <input type="search" id="db-search" placeholder="Filtra por marca, modelo o polímero (ej. Bambu, Voron, PETG, TPU)..." autocomplete="off">
+              <span class="sr-only" data-i18n="eco.searchLabel">Buscar impresora o material</span>
+              <input type="search" id="db-search" data-i18n-placeholder="eco.searchPlaceholder" placeholder="Filtra por marca, modelo o polímero (ej. Bambu, Voron, PETG, TPU)..." autocomplete="off">
             </label>
           </div>
           <div id="db-results" class="db-grid" aria-live="polite"></div>
@@ -308,22 +305,22 @@
     <section id="empezar" class="section">
       <div class="container cta-panel reveal">
         <div>
-          <span class="section-tag">Listo en Linux (Wayland &amp; X11)</span>
-          <h2>Empieza a laminar con FerriSlicer hoy</h2>
-          <p>Ejecuta la interfaz gráfica o integra el motor paralelo en tus flujos mediante línea de comandos.</p>
+          <span class="section-tag" data-i18n="start.tag">Linux (AppImage, DEB, RPM, Arch) • Windows • macOS</span>
+          <h2 data-i18n="start.title">Empieza a laminar con FerriSlicer hoy</h2>
+          <p data-i18n="start.desc">Ejecuta la interfaz gráfica o integra el motor paralelo en tus flujos mediante línea de comandos.</p>
         </div>
         <div class="code-stack">
           <div class="code-row">
             <code>./ferrislicer</code>
-            <button type="button" class="copy-btn" data-copy="./ferrislicer">Copiar</button>
+            <button type="button" class="copy-btn" data-copy="./ferrislicer" data-i18n="common.copy">Copiar</button>
           </div>
           <div class="code-row">
             <code>./ferrislicer --slice pieza.stl -o pieza.gcode</code>
-            <button type="button" class="copy-btn" data-copy="./ferrislicer --slice pieza.stl -o pieza.gcode">Copiar</button>
+            <button type="button" class="copy-btn" data-copy="./ferrislicer --slice pieza.stl -o pieza.gcode" data-i18n="common.copy">Copiar</button>
           </div>
           <div class="code-row">
             <code>./ferrislicer --mode preview --sample boat</code>
-            <button type="button" class="copy-btn" data-copy="./ferrislicer --mode preview --sample boat">Copiar</button>
+            <button type="button" class="copy-btn" data-copy="./ferrislicer --mode preview --sample boat" data-i18n="common.copy">Copiar</button>
           </div>
         </div>
       </div>
@@ -336,7 +333,7 @@
         <span class="brand-name">FerriSlicer</span>
         <span class="version-pill">v0.0.1</span>
       </div>
-      <p>Motor de laminado 3D en Rust puro • Rápido, seguro en memoria y diseñado para creadores.</p>
+      <p data-i18n="footer.copy">Motor de laminado 3D en Rust puro • Rápido, seguro en memoria y diseñado para creadores.</p>
     </div>
   </footer>
 
@@ -345,9 +342,9 @@
     <div class="lightbox-bar">
       <span id="lightbox-title"></span>
       <div class="lightbox-controls">
-        <button type="button" id="lb-prev" class="icon-btn" aria-label="Captura anterior">←</button>
-        <button type="button" id="lb-next" class="icon-btn" aria-label="Siguiente captura">→</button>
-        <button type="button" id="lb-close" class="icon-btn" aria-label="Cerrar visor">✕</button>
+        <button type="button" id="lb-prev" class="icon-btn" aria-label="Previous">←</button>
+        <button type="button" id="lb-next" class="icon-btn" aria-label="Next">→</button>
+        <button type="button" id="lb-close" class="icon-btn" aria-label="Close">✕</button>
       </div>
     </div>
     <img id="lightbox-img" src="" alt="">
