@@ -77,10 +77,10 @@ pub struct Camera3D {
 impl Default for Camera3D {
     fn default() -> Self {
         Self {
-            yaw: -0.68,
+            yaw: -0.58,
             pitch: 0.56,
-            distance: 270.0,
-            target: Vec3::new(0.0, 0.0, 22.0),
+            distance: 385.0,
+            target: Vec3::new(0.0, 0.0, 14.0),
             orthographic: false,
         }
     }
