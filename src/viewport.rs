@@ -472,46 +472,136 @@ fn draw_build_plate(
         }
     }
 
-    // Front edge highlight bar and technical printer + plate nameplate banner
+    // 3D physical build-plate side rims & front nameplate skirt/apron (attached flush to the bed)
     let proj = camera.projector(rect);
-    if let (Some((fl, _)), Some((fr, _))) = (
-        proj.project(Vec3::new(-hx * 0.48, -hy - 1.8, 0.0)),
-        proj.project(Vec3::new(hx * 0.48, -hy - 1.8, 0.0)),
-    ) {
-        painter.line_segment([fl, fr], Stroke::new(2.4_f32, tokens.accent));
+    let skirt_fill = Color32::from_rgb(
+        (tokens.vp_plate_fill.r() as f32 * 0.78) as u8,
+        (tokens.vp_plate_fill.g() as f32 * 0.78) as u8,
+        (tokens.vp_plate_fill.b() as f32 * 0.84) as u8,
+    );
+    let side_fill = Color32::from_rgb(
+        (tokens.vp_plate_fill.r() as f32 * 0.65) as u8,
+        (tokens.vp_plate_fill.g() as f32 * 0.65) as u8,
+        (tokens.vp_plate_fill.b() as f32 * 0.72) as u8,
+    );
+    let rim_h = 5.5_f32;
+    let skirt_h = 13.5_f32;
+    let skirt_flare = 2.8_f32;
+
+    // Left, Right & Back subtle bed thickness rims (only drawn when facing the camera)
+    let side_quads: [([Vec3; 4], Vec3); 3] = [
+        (
+            [
+                Vec3::new(-hx, -hy, 0.0),
+                Vec3::new(-hx, hy, 0.0),
+                Vec3::new(-hx, hy, -rim_h),
+                Vec3::new(-hx, -hy, -rim_h),
+            ],
+            Vec3::new(-1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                Vec3::new(hx, -hy, 0.0),
+                Vec3::new(hx, hy, 0.0),
+                Vec3::new(hx, hy, -rim_h),
+                Vec3::new(hx, -hy, -rim_h),
+            ],
+            Vec3::new(1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                Vec3::new(-hx, hy, 0.0),
+                Vec3::new(hx, hy, 0.0),
+                Vec3::new(hx, hy, -rim_h),
+                Vec3::new(-hx, hy, -rim_h),
+            ],
+            Vec3::new(0.0, 1.0, 0.0),
+        ),
+    ];
+    for (quad, normal) in &side_quads {
+        let center = Vec3::new(
+            (quad[0].x + quad[2].x) * 0.5,
+            (quad[0].y + quad[2].y) * 0.5,
+            -rim_h * 0.5,
+        );
+        if proj.eye.sub(center).dot(*normal) > 0.0 {
+            let pts: Vec<Pos2> = quad.iter().filter_map(|&p| proj.project(p).map(|(pt, _)| pt)).collect();
+            if pts.len() == 4 {
+                painter.add(Shape::convex_polygon(
+                    pts,
+                    side_fill,
+                    Stroke::new(1.0_f32, tokens.vp_plate_border),
+                ));
+            }
+        }
     }
-    if let Some((front_lbl, _)) = proj.project(Vec3::new(0.0, -hy - 16.0, 0.0)) {
-        let plate_clean = plate_name.trim();
-        let banner_text = if plate_clean.is_empty() {
-            format!("{}  •  {:.0} × {:.0} mm", printer_label, plate_size.x, plate_size.y)
-        } else {
-            format!(
-                "{}  •  {}  •  {:.0} × {:.0} mm",
-                printer_label, plate_clean, plate_size.x, plate_size.y
-            )
-        };
-        let approx_w = (banner_text.chars().count() as f32 * 6.4 + 26.0).clamp(180.0, 440.0);
-        let plaque = Rect::from_center_size(front_lbl, vec2(approx_w, 22.0));
-        painter.rect_filled(plaque, CornerRadius::same(5), tokens.vp_hud_bg);
-        painter.rect_stroke(
-            plaque,
-            CornerRadius::same(5),
-            Stroke::new(1.0_f32, tokens.border_subtle),
-            egui::StrokeKind::Inside,
-        );
-        // Accent left indicator bar on the nameplate
-        let stripe = Rect::from_min_max(
-            pos2(plaque.left() + 1.0, plaque.top() + 3.0),
-            pos2(plaque.left() + 4.0, plaque.bottom() - 3.0),
-        );
-        painter.rect_filled(stripe, CornerRadius::same(2), tokens.accent);
-        painter.text(
-            pos2(plaque.center().x + 2.0, plaque.center().y),
-            Align2::CENTER_CENTER,
-            banner_text,
-            FontId::monospace(10.5),
-            tokens.vp_hud_text,
-        );
+
+    // Front build-plate skirt/apron panel (y = -hy, angled slightly forward like a machined bed lip)
+    let front_skirt_pts_3d = [
+        Vec3::new(-hx, -hy, 0.0),
+        Vec3::new(hx, -hy, 0.0),
+        Vec3::new(hx, -hy - skirt_flare, -skirt_h),
+        Vec3::new(-hx, -hy - skirt_flare, -skirt_h),
+    ];
+    let front_facing = proj
+        .eye
+        .sub(Vec3::new(0.0, -hy, -skirt_h * 0.5))
+        .dot(Vec3::new(0.0, -1.0, 0.15))
+        > -20.0;
+    if front_facing {
+        let skirt_pts: Vec<Pos2> = front_skirt_pts_3d
+            .iter()
+            .filter_map(|&p| proj.project(p).map(|(pt, _)| pt))
+            .collect();
+        if skirt_pts.len() == 4 {
+            painter.add(Shape::convex_polygon(
+                skirt_pts.clone(),
+                skirt_fill,
+                Stroke::new(1.2_f32, tokens.vp_plate_border),
+            ));
+            // Crisp accent top seam along the front lip
+            painter.line_segment([skirt_pts[0], skirt_pts[1]], Stroke::new(2.2_f32, tokens.accent));
+
+            // Printed silkscreen-style printer + plate label aligned directly along the front skirt
+            if let (Some((pl, _)), Some((pr, _)), Some((pc, _))) = (
+                proj.project(Vec3::new(-hx * 0.65, -hy - skirt_flare * 0.5, -skirt_h * 0.5)),
+                proj.project(Vec3::new(hx * 0.65, -hy - skirt_flare * 0.5, -skirt_h * 0.5)),
+                proj.project(Vec3::new(0.0, -hy - skirt_flare * 0.5, -skirt_h * 0.5)),
+            ) {
+                let plate_clean = plate_name.trim();
+                let banner_text = if plate_clean.is_empty() {
+                    format!("{}  •  {:.0}×{:.0} mm", printer_label, plate_size.x, plate_size.y)
+                } else {
+                    format!(
+                        "{}  •  {}  •  {:.0}×{:.0} mm",
+                        printer_label, plate_clean, plate_size.x, plate_size.y
+                    )
+                };
+                let mut angle = (pr.y - pl.y).atan2(pr.x - pl.x);
+                if angle > std::f32::consts::FRAC_PI_2 {
+                    angle -= std::f32::consts::PI;
+                } else if angle < -std::f32::consts::FRAC_PI_2 {
+                    angle += std::f32::consts::PI;
+                }
+                let skirt_span = pl.distance(pr);
+                if skirt_span > 70.0 {
+                    let font_size = (skirt_span / 32.0).clamp(8.5, 11.5);
+                    let galley = painter.layout_no_wrap(
+                        banner_text,
+                        FontId::monospace(font_size),
+                        tokens.vp_hud_text,
+                    );
+                    let half = galley.size() * 0.5;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    let offset_x = half.x * cos_a - half.y * sin_a;
+                    let offset_y = half.x * sin_a + half.y * cos_a;
+                    let text_pos = pos2(pc.x - offset_x, pc.y - offset_y);
+                    let mut shape = egui::epaint::TextShape::new(text_pos, galley, tokens.vp_hud_text);
+                    shape.angle = angle;
+                    painter.add(Shape::Text(shape));
+                }
+            }
+        }
     }
 
     // Optional millimeter side rulers along Left (Y), Right (Y), and Front (X) plate edges
