@@ -9,6 +9,7 @@ name = "ferrislicer"
 path = "src/main.rs"
 
 [dependencies]
+animateicons-egui = { git = "https://github.com/vguardiola/animateicons-rs.git" }
 eframe = { version = "0.31.1", default-features = true }
 egui = "0.31.1"
 png = "0.17.16"

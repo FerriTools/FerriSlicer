@@ -165,6 +165,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "animateicons-core"
+version = "0.1.0"
+source = "git+https://github.com/vguardiola/animateicons-rs.git#1f275ef6e1c5dd9182b5456397cdd9e62949d057"
+dependencies = [
+ "kurbo",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "animateicons-egui"
+version = "0.1.0"
+source = "git+https://github.com/vguardiola/animateicons-rs.git#1f275ef6e1c5dd9182b5456397cdd9e62949d057"
+dependencies = [
+ "animateicons-core",
+ "egui",
+ "kurbo",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1087,6 +1106,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
+name = "euclid"
+version = "0.22.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1131,6 +1159,7 @@ dependencies = [
 name = "ferrislicer"
 version = "0.0.1"
 dependencies = [
+ "animateicons-egui",
  "eframe",
  "egui",
  "png 0.17.16",
@@ -1740,6 +1769,17 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "kurbo"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c62026ae44756f8a599ba21140f350303d4f08dcdcc71b5ad9c9bb8128c13c62"
+dependencies = [
+ "arrayvec",
+ "euclid",
+ "smallvec",
+]
 
 [[package]]
 name = "libc"

@@ -11,7 +11,7 @@ use egui::{
     Stroke, Ui, ViewportCommand,
 };
 
-use crate::icons::{draw_icon, paint_inline_icon, Icon};
+use crate::icons::{draw_animated_icon, draw_icon, paint_inline_icon, Icon};
 use crate::mesh::{
     load_mesh_file, make_benchmark_boat, make_calibration_cube, make_cylinder_part,
     make_flow_chips, make_overhang_test, make_pa_tower, make_parametric_bracket,
@@ -5874,7 +5874,7 @@ fn icon_pill_button(
         egui::pos2(rect.left() + 6.0, rect.center().y - 7.0),
         vec2(14.0, 14.0),
     );
-    draw_icon(painter, icon_rect, icon, fg);
+    draw_animated_icon(ui.ctx(), painter, icon_rect, resp.id, icon, hovered, fg);
     painter.text(
         egui::pos2(rect.left() + 24.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -5960,7 +5960,15 @@ fn window_chrome_button(
     } else {
         tokens.text_secondary
     };
-    draw_icon(painter, rect.shrink2(vec2(7.0, 5.0)), icon, fg);
+    draw_animated_icon(
+        ui.ctx(),
+        painter,
+        rect.shrink2(vec2(7.0, 5.0)),
+        resp.id,
+        icon,
+        hovered,
+        fg,
+    );
     resp.on_hover_text(tooltip).clicked()
 }
 
@@ -5998,10 +6006,13 @@ fn icon_only_button_active(
         ),
         egui::StrokeKind::Inside,
     );
-    draw_icon(
+    draw_animated_icon(
+        ui.ctx(),
         painter,
-        rect.shrink(6.0),
+        rect.shrink(5.0),
+        resp.id,
         icon,
+        hovered,
         if active {
             tokens.accent_text
         } else {
@@ -6037,7 +6048,15 @@ fn icon_only_button(ui: &mut Ui, icon: Icon, tooltip: &str, tokens: &ThemeTokens
         ),
         egui::StrokeKind::Inside,
     );
-    draw_icon(painter, rect.shrink(6.0), icon, tokens.text_primary);
+    draw_animated_icon(
+        ui.ctx(),
+        painter,
+        rect.shrink(5.0),
+        resp.id,
+        icon,
+        hovered,
+        tokens.text_primary,
+    );
     resp.on_hover_text(tooltip).clicked()
 }
 
@@ -6281,7 +6300,15 @@ fn star_toggle_button(ui: &mut Ui, is_fav: bool, tooltip: &str, tokens: &ThemeTo
     } else {
         tokens.text_muted
     };
-    draw_icon(ui.painter(), rect.shrink(3.0), icon, color);
+    draw_animated_icon(
+        ui.ctx(),
+        ui.painter(),
+        rect.shrink(2.5),
+        resp.id,
+        icon,
+        hovered,
+        color,
+    );
     resp.on_hover_text(tooltip).clicked()
 }
 
