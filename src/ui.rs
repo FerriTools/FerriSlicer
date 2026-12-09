@@ -1835,48 +1835,93 @@ impl FerriSlicerApp {
             ui.separator();
             ui.add_space(6.0);
 
-            // SolidCraft Document / Plate Tabs
+            // SolidCraft Document / Plate Tabs (closable with icon or middle-click)
             let mut switch_to = None;
+            let mut close_plate: Option<usize> = None;
             let mut add_plate = false;
             for (i, plate) in self.plates.iter().enumerate() {
                 let active = !self.show_start_screen && i == self.active_plate;
-                let tab_btn = egui::Button::new(
-                    RichText::new(&plate.title)
-                        .size(11.5)
-                        .color(if active {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_muted
-                        }),
-                )
-                .fill(if active {
-                    tokens.bg_card
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(if active {
-                    Stroke::new(1.0_f32, tokens.border_strong)
-                } else {
-                    Stroke::NONE
-                })
-                .corner_radius(CornerRadius::same(5));
-                if ui.add(tab_btn).clicked() {
-                    switch_to = Some(i);
-                }
+                let frame = Frame::new()
+                    .fill(if active {
+                        tokens.bg_card
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.0_f32, tokens.border_strong)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 4,
+                        top: 2,
+                        bottom: 2,
+                    });
+                frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let tab_resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(&plate.title)
+                                    .size(11.5)
+                                    .color(if active {
+                                        tokens.text_primary
+                                    } else {
+                                        tokens.text_muted
+                                    }),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .frame(false),
+                        );
+                        if tab_resp.clicked() {
+                            switch_to = Some(i);
+                        }
+                        if tab_resp.middle_clicked() {
+                            close_plate = Some(i);
+                        }
+                        if tab_close_button(ui, ("plate_tab_close", i), "Close plate", tokens) {
+                            close_plate = Some(i);
+                        }
+                    });
+                });
             }
             if let Some(i) = switch_to {
                 self.active_plate = i;
                 self.show_start_screen = false;
             }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("+").size(13.0).color(tokens.text_secondary))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                )
-                .on_hover_text("New Build Plate (Ctrl+N)")
-                .clicked()
-            {
+            if let Some(idx) = close_plate {
+                if self.plates.len() > 1 {
+                    let removed = self.plates.remove(idx);
+                    if let Some(job) = &mut self.slice_job {
+                        if job.plate_idx == idx {
+                            job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.slice_job = None;
+                        } else if job.plate_idx > idx {
+                            job.plate_idx -= 1;
+                        }
+                    }
+                    if self.active_plate >= self.plates.len() {
+                        self.active_plate = self.plates.len() - 1;
+                    } else if idx < self.active_plate {
+                        self.active_plate -= 1;
+                    }
+                    self.status_message = format!("Closed plate \"{}\"", removed.title);
+                } else {
+                    if let Some(job) = self.slice_job.take() {
+                        job.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let old_title = self.plates[0].title.clone();
+                    self.plates[0] = PlateDocument::new_empty("Plate 1".to_string());
+                    self.active_plate = 0;
+                    self.show_start_screen = true;
+                    self.mode = WorkspaceMode::Prepare;
+                    self.status_message = format!("Closed plate \"{old_title}\"");
+                }
+            }
+            if icon_only_button(ui, Icon::Plus, "New Build Plate (Ctrl+N)", tokens) {
                 add_plate = true;
             }
             if add_plate && self.plates.len() < 8 {
@@ -4028,13 +4073,6 @@ impl FerriSlicerApp {
 
     fn draw_status_bar(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
         ui.horizontal_centered(|ui| {
-            paint_inline_icon(ui, 13.0, Icon::Shield, tokens.success);
-            ui.label(
-                RichText::new("Pure Rust • Memory-Safe Engine")
-                    .size(10.5)
-                    .color(tokens.success),
-            );
-            ui.separator();
             ui.label(
                 RichText::new(&self.status_message)
                     .size(10.5)
@@ -4077,10 +4115,13 @@ impl FerriSlicerApp {
                 ui.horizontal(|ui| {
                     paint_inline_icon(ui, 15.0, Icon::Search, tokens.accent);
                     ui.add_sized(
-                        vec2(ui.available_width(), 24.0),
+                        vec2((ui.available_width() - 34.0).max(120.0), 24.0),
                         egui::TextEdit::singleline(&mut self.command_query)
                             .hint_text("Type a command (slice, import, gyroid, temp tower, theme)..."),
                     );
+                    if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
+                        self.command_palette_open = false;
+                    }
                 });
                 ui.separator();
 
@@ -4089,8 +4130,8 @@ impl FerriSlicerApp {
                     ("Slice Plate (Parallel)", "Ctrl+R", "slice"),
                     ("Import 3D Model (STL / 3MF / OBJ)", "Ctrl+I", "import"),
                     ("Export G-code", "Ctrl+G", "export"),
-                    ("Browse Printer Database (34 printers)", "", "db_printers"),
-                    ("Browse Material Database (42 filaments)", "", "db_filaments"),
+                    ("Browse Printer Database (114 printers)", "", "db_printers"),
+                    ("Browse Material Database (155 filaments)", "", "db_filaments"),
                     ("Show Keyboard Shortcuts", "?", "shortcuts"),
                     ("Auto-Arrange Objects on Plate", "A", "arrange"),
                     ("Generate Temperature Tower Calibration", "", "temp"),
@@ -4180,7 +4221,7 @@ impl FerriSlicerApp {
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Close (Esc)").clicked() {
+                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
                             self.shortcuts_open = false;
                         }
                     });
@@ -4292,7 +4333,7 @@ impl FerriSlicerApp {
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Close (Esc)").clicked() {
+                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
                             close_now = true;
                         }
                     });
@@ -4648,7 +4689,7 @@ impl FerriSlicerApp {
                             .color(tokens.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
                             close_now = true;
                         }
                         if ui
@@ -5490,12 +5531,31 @@ impl FerriSlicerApp {
     }
 
     fn draw_about_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        const THIRD_PARTY: &[(&str, &str, &str, &str)] = &[
+            ("egui", "0.31.1", "MIT OR Apache-2.0", "Immediate-mode GUI framework"),
+            ("eframe", "0.31.1", "MIT OR Apache-2.0", "Cross-platform desktop application shell"),
+            ("animateicons-egui", "0.1.0", "MIT", "Animated vector UI icons (animateicons-rs)"),
+            ("Lucide Icons", "via animateicons", "ISC", "Vector iconography set"),
+            ("rayon", "1.12.0", "MIT OR Apache-2.0", "Multi-threaded parallel slicing engine"),
+            ("png", "0.17.16", "MIT OR Apache-2.0", "PNG encoding for G-code thumbnails & captures"),
+            ("quick-xml", "0.37.5", "MIT", "XML parser for 3MF mesh models"),
+            ("zip", "2.6.1", "MIT", "ZIP archive reader for 3MF packages"),
+            ("rfd", "0.15.4", "MIT", "Native OS file open/save dialogs"),
+            ("serde", "1.0.229", "MIT OR Apache-2.0", "Data serialization framework"),
+            ("thiserror", "2.0.21", "MIT OR Apache-2.0", "Structured error definitions"),
+            ("kurbo", "0.11.3", "Apache-2.0 OR MIT", "2D Bézier path & vector geometry"),
+            ("winit", "0.30.13", "Apache-2.0", "Cross-platform window management"),
+            ("glow", "0.16.0", "MIT OR Apache-2.0 OR Zlib", "OpenGL / GPU rendering bindings"),
+            ("epaint / egui_glow", "0.31.1", "MIT OR Apache-2.0", "2D mesh tessellation & GPU painter"),
+            ("flate2", "1.1.11", "MIT OR Apache-2.0", "DEFLATE stream decompression"),
+        ];
+
         egui::Window::new("About FerriSlicer")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(380.0)
+            .fixed_size(vec2(560.0, 500.0))
             .frame(
                 Frame::new()
                     .fill(tokens.bg_panel)
@@ -5504,36 +5564,169 @@ impl FerriSlicerApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
+                // Header with brand + icon close button
                 ui.horizontal(|ui| {
-                    paint_inline_icon(ui, 24.0, Icon::Logo, tokens.accent);
+                    paint_inline_icon(ui, 26.0, Icon::Logo, tokens.accent);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("FerriSlicer  v0.0.1")
-                                .size(15.0)
+                                .size(15.5)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
                         ui.label(
-                            RichText::new("Pure-Rust, Memory-Safe Parallel 3D Printing Slicer")
+                            RichText::new("Fast, Parallel 3D Printing Slicer")
                                 .size(11.0)
                                 .color(tokens.text_muted),
                         );
                     });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
+                            self.about_open = false;
+                        }
+                    });
                 });
-                ui.add_space(10.0);
+
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "Built in safe Rust with multi-threaded slicing (Rayon), pixel-exact Z-buffer 3D rendering, 34 printer profiles, 42 materials, and 60+ 3D printing parameters.",
+                        "Multi-threaded 3D slicer with hybrid GPU + pixel-exact Z-buffer preview, organic Tree & Normal supports, 114 printer profiles, 155 filaments, and native Klipper / Bambu / Marlin G-code export with embedded thumbnails.",
                     )
-                    .size(11.5)
+                    .size(11.2)
                     .color(tokens.text_secondary),
                 );
-                ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        self.about_open = false;
-                    }
+
+                ui.add_space(10.0);
+
+                // Application License card
+                Frame::new()
+                    .fill(tokens.bg_card)
+                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("LICENSE")
+                                    .size(10.5)
+                                    .strong()
+                                    .monospace()
+                                    .color(tokens.text_muted),
+                            );
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(tokens.accent_soft)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("MIT License")
+                                            .size(10.5)
+                                            .strong()
+                                            .monospace()
+                                            .color(tokens.accent),
+                                    );
+                                });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("© 2026 FerriSlicer Contributors")
+                                        .size(10.5)
+                                        .color(tokens.text_muted),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Released under the MIT License (see LICENSE). Free to use, copy, modify, merge, publish, and distribute with attribution, provided \"as is\" without warranty.",
+                            )
+                            .size(10.5)
+                            .color(tokens.text_secondary),
+                        );
+                    });
+
+                ui.add_space(10.0);
+
+                // Third-Party Dependencies & Licenses header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("OPEN-SOURCE COMPONENTS & LICENSES")
+                            .size(10.5)
+                            .strong()
+                            .monospace()
+                            .color(tokens.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} components", THIRD_PARTY.len()))
+                                .size(10.0)
+                                .monospace()
+                                .color(tokens.text_muted),
+                        );
+                    });
                 });
+                ui.add_space(4.0);
+
+                Frame::new()
+                    .fill(tokens.bg_card)
+                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("about_licenses_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(245.0)
+                            .show(ui, |ui| {
+                                for (idx, (name, ver, lic, desc)) in
+                                    THIRD_PARTY.iter().enumerate()
+                                {
+                                    if idx > 0 {
+                                        ui.separator();
+                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(*name)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(tokens.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(*ver)
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(tokens.text_muted),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                Frame::new()
+                                                    .fill(tokens.bg_input)
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        tokens.border_subtle,
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .inner_margin(Margin::symmetric(6, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(*lic)
+                                                                .size(9.8)
+                                                                .monospace()
+                                                                .color(tokens.text_secondary),
+                                                        );
+                                                    });
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(*desc)
+                                            .size(10.2)
+                                            .color(tokens.text_muted),
+                                    );
+                                }
+                            });
+                    });
             });
     }
 }
@@ -5933,6 +6126,35 @@ fn handle_borderless_window_resize(ctx: &egui::Context) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
         }
     }
+}
+
+fn tab_close_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    tooltip: &str,
+    tokens: &ThemeTokens,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(214, 64, 78));
+    }
+    let fg = if hovered {
+        Color32::WHITE
+    } else {
+        tokens.text_muted
+    };
+    draw_animated_icon(
+        ui.ctx(),
+        painter,
+        rect.shrink(3.0),
+        ui.make_persistent_id(id_salt),
+        Icon::WinClose,
+        hovered,
+        fg,
+    );
+    resp.on_hover_text(tooltip).clicked()
 }
 
 fn window_chrome_button(

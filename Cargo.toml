@@ -2,6 +2,7 @@
 name = "ferrislicer"
 version = "0.0.1"
 edition = "2021"
+license = "MIT"
 description = "FerriSlicer — a fast, memory-safe Rust 3D slicer"
 
 [[bin]]
