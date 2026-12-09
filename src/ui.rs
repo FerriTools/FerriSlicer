@@ -1104,13 +1104,17 @@ impl FerriSlicerApp {
             );
             self.apply_slice_result(plate_idx, res, false);
         }
-        let default_name = format!(
-            "{}_{}.gcode",
-            self.current_plate()
-                .title
-                .replace(' ', "_")
-                .to_lowercase(),
-            self.filaments[self.active_filament].material.to_lowercase()
+        let plate = self.current_plate();
+        let duration_s = plate
+            .slice_result
+            .as_ref()
+            .map_or(0.0, |s| s.total_time_s);
+        let first_obj_name = plate.objects.first().map(|o| o.name.as_str());
+        let default_name = suggested_gcode_filename(
+            &plate.title,
+            first_obj_name,
+            duration_s,
+            &self.filaments[self.active_filament].material,
         );
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Export G-code")
@@ -6281,9 +6285,94 @@ fn star_toggle_button(ui: &mut Ui, is_fav: bool, tooltip: &str, tokens: &ThemeTo
     resp.on_hover_text(tooltip).clicked()
 }
 
+/// Sanitize a name for filesystem-safe G-code filenames: spaces and unsafe punctuation become `_`.
+fn sanitize_filename_part(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_us = false;
+    for ch in raw.trim().chars() {
+        let is_sep = ch.is_whitespace() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
+        if is_sep {
+            if !last_us && !out.is_empty() {
+                out.push('_');
+                last_us = true;
+            }
+        } else {
+            out.push(ch);
+            last_us = ch == '_';
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Returns true if the plate title is still an untouched generic placeholder like "Plate 1".
+fn is_generic_plate_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("Plate ") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// Build the proposed G-code filename:
+/// `<plate_or_project_name>_<duration_min>m_<material>.gcode` with underscores instead of spaces.
+fn suggested_gcode_filename(
+    plate_title: &str,
+    first_object_name: Option<&str>,
+    duration_s: f32,
+    material: &str,
+) -> String {
+    let base_raw = if !is_generic_plate_title(plate_title) {
+        plate_title.trim()
+    } else if let Some(obj_name) = first_object_name.filter(|s| !s.trim().is_empty()) {
+        // Strip common 3D model extensions (.stl, .3mf, .obj)
+        std::path::Path::new(obj_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(obj_name)
+    } else if !plate_title.trim().is_empty() {
+        plate_title.trim()
+    } else {
+        "FerriSlicer_Project"
+    };
+
+    let base = sanitize_filename_part(base_raw);
+    let base = if base.is_empty() {
+        "FerriSlicer_Project".to_string()
+    } else {
+        base
+    };
+    let minutes = (duration_s / 60.0).round().max(1.0) as u32;
+    let mat = sanitize_filename_part(material);
+    let mat = if mat.is_empty() { "PLA".to_string() } else { mat };
+
+    format!("{base}_{minutes}m_{mat}.gcode")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_gcode_filename_uses_plate_or_project_minutes_and_material() {
+        // Custom plate name with spaces -> underscores + minutes + material
+        assert_eq!(
+            suggested_gcode_filename("Carcasa Superior", Some("part.stl"), 2700.0, "PETG"),
+            "Carcasa_Superior_45m_PETG.gcode"
+        );
+        // Generic "Plate 1" -> falls back to project/model name without extension
+        assert_eq!(
+            suggested_gcode_filename("Plate 1", Some("Mi Barco Benchy.stl"), 5460.0, "PLA"),
+            "Mi_Barco_Benchy_91m_PLA.gcode"
+        );
+        // Empty plate title & no object -> safe fallback
+        assert_eq!(
+            suggested_gcode_filename("", None, 120.0, "PA-CF"),
+            "FerriSlicer_Project_2m_PA-CF.gcode"
+        );
+    }
 
     #[test]
     fn prefs_roundtrip_saves_last_used_and_multiple_favorites() {
