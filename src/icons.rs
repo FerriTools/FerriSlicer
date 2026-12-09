@@ -50,6 +50,7 @@ pub enum Icon {
     StarFilled,
     StarOutline,
     Settings,
+    Database,
 }
 
 impl Icon {
@@ -98,6 +99,7 @@ impl Icon {
             Self::Help => AiIcon::LuCircleQuestionMark,
             Self::StarOutline => AiIcon::LuStar,
             Self::Settings => AiIcon::LuSettings,
+            Self::Database => AiIcon::LuDatabase,
         })
     }
 }

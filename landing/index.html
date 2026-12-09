@@ -3,12 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark">
   <script>
     (function () {
       var saved = localStorage.getItem('ferrislicer-theme');
       if (saved === 'light' || saved === 'dark') {
         document.querySelector('meta[name="color-scheme"]').setAttribute('content', saved);
+      } else if (saved === 'auto') {
+        document.querySelector('meta[name="color-scheme"]').setAttribute('content', 'light dark');
       }
     })();
   </script>
@@ -21,10 +23,10 @@
     <div class="container nav-inner">
       <a href="#" class="brand" aria-label="FerriSlicer">
         <svg class="brand-logo" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
-          <rect width="32" height="32" rx="8" fill="#1d4ed8"/>
-          <polygon points="16,5 26,10.5 16,16 6,10.5" fill="#60a5fa"/>
-          <polygon points="6,13.5 16,19 26,13.5 26,17.5 16,23 6,17.5" fill="#93c5fd"/>
-          <polygon points="6,20.5 16,26 26,20.5 26,23.5 16,29 6,23.5" fill="#eff6ff"/>
+          <rect width="32" height="32" rx="8" fill="#c2410c"/>
+          <polygon points="16,5 26,10.5 16,16 6,10.5" fill="#ff9860"/>
+          <polygon points="6,13.5 16,19 26,13.5 26,17.5 16,23 6,17.5" fill="#fdba74"/>
+          <polygon points="6,20.5 16,26 26,20.5 26,23.5 16,29 6,23.5" fill="#fff7ed"/>
         </svg>
         <span class="brand-name">FerriSlicer</span>
         <span class="version-pill">v0.0.1</span>
@@ -90,7 +92,7 @@
             </div>
             <div>
               <dt data-i18n="metrics.params">Parámetros</dt>
-              <dd>90+</dd>
+              <dd>140+</dd>
             </div>
           </dl>
         </div>

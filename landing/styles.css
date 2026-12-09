@@ -1,24 +1,24 @@
 /* FerriSlicer Landing Page — Modern CSS with light-dark() & color-scheme */
 
 :root {
-  color-scheme: light dark;
+  color-scheme: dark;
 
-  --bg: light-dark(#f6f8fc, #0b0f17);
-  --bg-alt: light-dark(#edf1f8, #111827);
-  --surface: light-dark(#ffffff, #151d2e);
-  --surface-2: light-dark(#f1f5f9, #1b2538);
-  --border: light-dark(rgba(15, 23, 42, 0.10), rgba(148, 163, 184, 0.16));
-  --border-strong: light-dark(rgba(15, 23, 42, 0.18), rgba(148, 163, 184, 0.30));
+  --bg: light-dark(#faf7f4, #110f0d);
+  --bg-alt: light-dark(#f2ece6, #171310);
+  --surface: light-dark(#ffffff, #1f1916);
+  --surface-2: light-dark(#f5eee8, #29211d);
+  --border: light-dark(rgba(41, 28, 18, 0.11), rgba(232, 166, 128, 0.14));
+  --border-strong: light-dark(rgba(41, 28, 18, 0.20), rgba(232, 166, 128, 0.28));
 
-  --text: light-dark(#0f172a, #f1f5f9);
-  --text-soft: light-dark(#475569, #94a3b8);
-  --text-muted: light-dark(#64748b, #64748b);
+  --text: light-dark(#1c1410, #f5efe9);
+  --text-soft: light-dark(#5c4a3e, #b8a699);
+  --text-muted: light-dark(#786456, #8b796d);
 
-  --accent: #3b82f6;
-  --accent-strong: #2563eb;
+  --accent: #e86a33;
+  --accent-strong: #d05622;
   --accent-2: #10b981;
-  --accent-3: #f97316;
-  --shadow: light-dark(0 18px 40px rgba(15, 23, 42, 0.08), 0 22px 50px rgba(0, 0, 0, 0.45));
+  --accent-3: #f59e0b;
+  --shadow: light-dark(0 18px 40px rgba(41, 24, 12, 0.08), 0 22px 50px rgba(0, 0, 0, 0.50));
 
   --radius-sm: 8px;
   --radius-md: 14px;
@@ -293,7 +293,7 @@ code {
 }
 
 .gradient-text {
-  background: linear-gradient(135deg, #60a5fa, #3b82f6 45%, #f97316);
+  background: linear-gradient(135deg, #ffb085, #e86a33 50%, #f59e0b);
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
@@ -620,7 +620,7 @@ code {
   height: 100%;
   width: var(--w, 80%);
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--accent), #60a5fa);
+  background: linear-gradient(90deg, var(--accent), #fb923c);
 }
 
 .bar-fill.accent-2 {

@@ -316,9 +316,9 @@
   const themeIcon = document.getElementById('theme-icon');
   const themeLabel = document.getElementById('theme-label');
   const THEME_KEY = 'ferrislicer-theme';
-  const states = ['auto', 'dark', 'light'];
-  let currentTheme = localStorage.getItem(THEME_KEY) || 'auto';
-  if (!states.includes(currentTheme)) currentTheme = 'auto';
+  const states = ['dark', 'light', 'auto'];
+  let currentTheme = localStorage.getItem(THEME_KEY) || 'dark';
+  if (!states.includes(currentTheme)) currentTheme = 'dark';
 
   function applyTheme(state) {
     if (state === 'dark' || state === 'light') {

@@ -902,7 +902,15 @@ fn tool_list_filaments(args: &Json) -> Result<Json, String> {
                 ),
                 ("density_g_cm3", Json::n(round3(f.density_g_cm3))),
                 ("fan_percent", Json::n(f.fan_percent as f64)),
+                ("min_fan_speed_pct", Json::n(f.min_fan_speed_pct as f64)),
+                ("overhang_fan_speed_pct", Json::n(f.overhang_fan_speed_pct as f64)),
+                ("aux_part_fan_pct", Json::n(f.aux_part_fan_pct as f64)),
+                ("exhaust_fan_pct", Json::n(f.exhaust_fan_pct as f64)),
+                ("chamber_temp_c", Json::n(f.chamber_temp as f64)),
+                ("softening_temp_c", Json::n(f.softening_temp as f64)),
+                ("pressure_advance_enabled", Json::Bool(f.pressure_advance_enabled)),
                 ("pressure_advance", Json::n(round3(f.pressure_advance))),
+                ("override_retraction", Json::Bool(f.override_retraction)),
                 ("cost_per_kg_usd", Json::n(f.cost_per_kg as f64)),
             ])
         })

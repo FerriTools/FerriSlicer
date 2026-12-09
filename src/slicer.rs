@@ -2947,9 +2947,35 @@ pub fn generate_full_gcode_with_thumbnails(
     let mut last_jerk: Option<i32> = None;
     let mut last_fan_pwm: Option<u8> = None;
     let mut e_pos: f64 = 0.0;
+    let eff_retr_len = if filament.override_retraction {
+        filament.retraction_length_override
+    } else {
+        printer.retraction_length
+    };
+    let eff_retr_speed = if filament.override_retraction {
+        filament.retraction_speed_override
+    } else {
+        printer.retraction_speed
+    };
+    let eff_deretr_speed = if filament.override_retraction {
+        filament.deretraction_speed_override
+    } else {
+        printer.deretraction_speed
+    };
+    let eff_zhop = if filament.override_retraction {
+        filament.z_hop_override
+    } else {
+        printer.z_hop
+    };
+    let eff_wipe_dist = if filament.override_retraction {
+        filament.wipe_distance_override
+    } else {
+        printer.wipe_distance
+    };
+    let z_shrink_scale = 100.0 / filament.shrinkage_z_pct.clamp(95.0, 105.0);
     let z_feed = (printer.max_speed_z * 60.0).clamp(180.0, 3600.0).round() as i32;
-    let retr_feed = (printer.retraction_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
-    let deretr_feed = (printer.deretraction_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
+    let retr_feed = (eff_retr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
+    let deretr_feed = (eff_deretr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
 
     if printer.use_relative_e {
         let _ = writeln!(out, "M83 ; Relative extrusion");
@@ -3064,28 +3090,37 @@ pub fn generate_full_gcode_with_thumbnails(
         if layer.index == 1 && (filament.first_layer_bed_temp - filament.bed_temp).abs() > 0.5 {
             let _ = writeln!(out, "M140 S{:.0} ; Other layers bed temp", filament.bed_temp);
         }
-        if layer.index == process.disable_fan_first_layers
-            && printer.has_auxiliary_fan
-            && process.aux_part_fan_pct > 0.5
-        {
-            let aux_pwm = ((process.aux_part_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        let eff_no_cool = filament
+            .no_cooling_first_layers
+            .max(process.disable_fan_first_layers);
+        let eff_aux_pct = process.aux_part_fan_pct.max(filament.aux_part_fan_pct);
+        if layer.index == eff_no_cool && printer.has_auxiliary_fan && eff_aux_pct > 0.5 {
+            let aux_pwm = ((eff_aux_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
             let _ = writeln!(out, "M106 P2 S{aux_pwm} ; Auxiliary part cooling fan");
+        }
+        if layer.index == 0 && printer.support_air_filtration && filament.exhaust_fan_pct > 0.5 {
+            let exh_pwm = ((filament.exhaust_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+            let _ = writeln!(out, "M106 P3 S{exh_pwm} ; Chamber exhaust / filtration fan");
         }
 
         // Dynamic layer cooling fan ramp (disable first N layers, ramp to full_fan_speed_at_layer)
-        let base_fan_pct = if layer.index < process.disable_fan_first_layers {
+        let base_fan_pct = if layer.index < eff_no_cool {
             0.0
         } else {
             let target = filament.fan_percent.min(process.max_fan_speed_pct);
-            let ramp_span = process
+            let full_at = filament
                 .full_fan_speed_at_layer
-                .saturating_sub(process.disable_fan_first_layers);
+                .max(process.full_fan_speed_at_layer);
+            let ramp_span = full_at.saturating_sub(eff_no_cool);
             if ramp_span == 0 {
                 target
             } else {
-                let step = (layer.index - process.disable_fan_first_layers + 1).min(ramp_span);
+                let step = (layer.index - eff_no_cool + 1).min(ramp_span);
                 let frac = step as f32 / ramp_span as f32;
-                let min_f = process.min_fan_speed_pct.min(target);
+                let min_f = filament
+                    .min_fan_speed_pct
+                    .max(process.min_fan_speed_pct)
+                    .min(target);
                 min_f + (target - min_f) * frac
             }
         };
@@ -3095,14 +3130,14 @@ pub fn generate_full_gcode_with_thumbnails(
         if layer.index > 0
             && printer.retract_on_layer_change
             && !retracted
-            && printer.retraction_length > 0.01
+            && eff_retr_len > 0.01
         {
             if printer.use_firmware_retraction {
                 let _ = writeln!(out, "G10");
             } else if printer.use_relative_e {
-                let _ = writeln!(out, "G1 E-{:.4} F{retr_feed}", printer.retraction_length);
+                let _ = writeln!(out, "G1 E-{eff_retr_len:.4} F{retr_feed}");
             } else {
-                e_pos -= printer.retraction_length as f64;
+                e_pos -= eff_retr_len as f64;
                 let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed}");
             }
             retracted = true;
@@ -3113,8 +3148,8 @@ pub fn generate_full_gcode_with_thumbnails(
             e_pos = 0.0;
         }
 
-        let z_out = (layer.z + printer.z_offset).max(0.02);
-        let allow_zhop = printer.z_hop > 0.01 && layer.z >= printer.retract_lift_above;
+        let z_out = (layer.z * z_shrink_scale + printer.z_offset).max(0.02);
+        let allow_zhop = eff_zhop > 0.01 && layer.z >= printer.retract_lift_above;
         let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
         last_f = Some(z_feed);
 
@@ -3173,11 +3208,11 @@ pub fn generate_full_gcode_with_thumbnails(
                 let travel_dist = seg.from.dist(seg.to);
                 let should_retract = !retracted
                     && !seg.no_retract
-                    && printer.retraction_length > 0.01
+                    && eff_retr_len > 0.01
                     && travel_dist >= printer.min_travel_before_retract.max(0.5);
                 if should_retract {
-                    if printer.wipe_while_retracting && printer.wipe_distance > 0.1 && travel_dist > 0.5 {
-                        let w = printer.wipe_distance.min(travel_dist * 0.4);
+                    if printer.wipe_while_retracting && eff_wipe_dist > 0.1 && travel_dist > 0.5 {
+                        let w = eff_wipe_dist.min(travel_dist * 0.4);
                         let dx = (seg.to.x - seg.from.x) / travel_dist;
                         let dy = (seg.to.y - seg.from.y) / travel_dist;
                         let wx = seg.from.x + ox + dx * w;
@@ -3188,26 +3223,25 @@ pub fn generate_full_gcode_with_thumbnails(
                         } else if printer.use_relative_e {
                             let _ = writeln!(
                                 out,
-                                "G1 X{wx:.3} Y{wy:.3} E-{:.4} F{retr_feed}",
-                                printer.retraction_length
+                                "G1 X{wx:.3} Y{wy:.3} E-{eff_retr_len:.4} F{retr_feed}"
                             );
                         } else {
-                            e_pos -= printer.retraction_length as f64;
+                            e_pos -= eff_retr_len as f64;
                             let _ = writeln!(out, "G1 X{wx:.3} Y{wy:.3} E{e_pos:.5} F{retr_feed}");
                         }
                         last_f = Some(retr_feed);
                     } else if printer.use_firmware_retraction {
                         let _ = writeln!(out, "G10");
                     } else if printer.use_relative_e {
-                        let _ = writeln!(out, "G1 E-{:.4} F{retr_feed}", printer.retraction_length);
+                        let _ = writeln!(out, "G1 E-{eff_retr_len:.4} F{retr_feed}");
                         last_f = Some(retr_feed);
                     } else {
-                        e_pos -= printer.retraction_length as f64;
+                        e_pos -= eff_retr_len as f64;
                         let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed}");
                         last_f = Some(retr_feed);
                     }
                     if allow_zhop {
-                        let _ = writeln!(out, "G1 Z{:.3} F{z_feed}", z_out + printer.z_hop);
+                        let _ = writeln!(out, "G1 Z{:.3} F{z_feed}", z_out + eff_zhop);
                         last_f = Some(z_feed);
                     }
                     retracted = true;
@@ -3224,7 +3258,7 @@ pub fn generate_full_gcode_with_thumbnails(
                         let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
                         last_f = Some(z_feed);
                     }
-                    let deretr_len = (printer.retraction_length + printer.retract_restart_extra).max(0.0);
+                    let deretr_len = (eff_retr_len + printer.retract_restart_extra).max(0.0);
                     if printer.use_firmware_retraction {
                         let _ = writeln!(out, "G11");
                     } else if printer.use_relative_e {
@@ -3251,6 +3285,12 @@ pub fn generate_full_gcode_with_thumbnails(
                 }
             }
         }
+    }
+
+    // Custom Filament End G-code
+    if !filament.filament_end_gcode.trim().is_empty() {
+        let fil_end = expand_gcode_template(&filament.filament_end_gcode, printer, filament, None);
+        let _ = writeln!(out, "{fil_end}");
     }
 
     // Custom Machine End G-code (expanded with printer/filament placeholders)
@@ -3428,11 +3468,16 @@ fn write_gcode_header(
     let _ = writeln!(out, "{start_gcode}");
 
     // Active heated chamber & adaptive bed mesh commands
-    if printer.support_chamber_temp_control && printer.chamber_temp > 10.0 {
+    let target_chamber = if filament.chamber_temp > 10.0 {
+        filament.chamber_temp
+    } else {
+        printer.chamber_temp
+    };
+    if printer.support_chamber_temp_control && target_chamber > 10.0 {
         let _ = writeln!(
             out,
             "M141 S{:.0} ; Set active chamber temperature",
-            printer.chamber_temp
+            target_chamber
         );
     }
     if printer.adaptive_bed_mesh
@@ -3452,7 +3497,7 @@ fn write_gcode_header(
                 "SET_VELOCITY_LIMIT VELOCITY={:.0} ACCEL={:.0}",
                 printer.max_speed_mm_s, accel
             );
-            if filament.pressure_advance > 0.0 {
+            if filament.pressure_advance_enabled && filament.pressure_advance > 0.0 {
                 let _ = writeln!(
                     out,
                     "SET_PRESSURE_ADVANCE ADVANCE={:.4}",
@@ -3465,7 +3510,7 @@ fn write_gcode_header(
         }
         GcodeFlavor::Bambu => {
             let _ = writeln!(out, "M204 S{:.0} ; Bambu acceleration", accel);
-            if filament.pressure_advance > 0.0 {
+            if filament.pressure_advance_enabled && filament.pressure_advance > 0.0 {
                 let _ = writeln!(
                     out,
                     "M900 K{:.4} L1000 M10 ; Bambu pressure advance",
@@ -3497,7 +3542,7 @@ fn write_gcode_header(
                 "M204 P{:.0} T{:.0} ; Marlin print/travel acceleration",
                 accel, travel_accel
             );
-            if filament.pressure_advance > 0.0 {
+            if filament.pressure_advance_enabled && filament.pressure_advance > 0.0 {
                 let _ = writeln!(
                     out,
                     "M900 K{:.4} ; Marlin linear advance",
@@ -3508,6 +3553,12 @@ fn write_gcode_header(
                 let _ = writeln!(out, "M486 S0 ; Marlin cancel-object index");
             }
         }
+    }
+
+    // Custom Filament Start G-code
+    if !filament.filament_start_gcode.trim().is_empty() {
+        let fil_start = expand_gcode_template(&filament.filament_start_gcode, printer, filament, None);
+        let _ = writeln!(out, "{fil_start}");
     }
 }
 
@@ -4058,5 +4109,41 @@ mod tests {
         assert!(gcode_x3.contains("M240 ; Snap photo"), "Expected timelapse G-code");
         // Layer 0 z = 0.20 + z_offset 0.15 = 0.350
         assert!(gcode_x3.contains("G1 Z0.350 "), "Expected z_offset applied to layer Z");
+    }
+
+    #[test]
+    fn material_settings_overrides_and_gcode_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(12.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let mut proc_cfg = ProcessProfile::presets().remove(2);
+        proc_cfg.enable_support = false;
+
+        // 1. TPU retraction override + PA disabled + custom filament start/end G-code
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let mut tpu = FilamentProfile::default_for("Elegoo", "TPU 95A").unwrap();
+        tpu.filament_start_gcode = "; CUSTOM_TPU_START [nozzle_diameter]".to_string();
+        tpu.filament_end_gcode = "; CUSTOM_TPU_END".to_string();
+
+        let res = slice_plate(&[obj.clone()], &printer, &tpu, &proc_cfg, &CalibrationHook::None);
+        let gcode = generate_full_gcode(&res, &printer, &tpu, &proc_cfg);
+        assert!(gcode.contains("; CUSTOM_TPU_START 0.40"), "Expected expanded filament start G-code");
+        assert!(gcode.contains("; CUSTOM_TPU_END"), "Expected filament end G-code");
+        assert!(gcode.contains("E-0.4000 "), "Expected TPU 0.4mm retraction override");
+        assert!(!gcode.contains("M900 K"), "Expected PA suppressed when pressure_advance_enabled == false");
+        assert!(gcode.contains("M106 P3 S"), "Expected chamber exhaust/filter fan M106 P3 on enclosed printer");
+
+        // 2. ABS filament chamber_temp drives M141 on QIDI Plus4
+        let qidi = PrinterProfile::default_for("QIDI", "Plus4").unwrap();
+        let abs = FilamentProfile::default_for("Bambu", "ABS").unwrap();
+        let res_abs = slice_plate(&[obj], &qidi, &abs, &proc_cfg, &CalibrationHook::None);
+        let gcode_abs = generate_full_gcode(&res_abs, &qidi, &abs, &proc_cfg);
+        assert!(gcode_abs.contains("M141 S50"), "Expected ABS filament chamber_temp (50C) in M141");
     }
 }

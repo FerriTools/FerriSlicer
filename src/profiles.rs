@@ -762,9 +762,10 @@ impl PrinterProfile {
     }
 }
 
-/// Material and extrusion behavior of a filament spool.
+/// Material and extrusion behavior of a filament spool (OrcaSlicer Material Settings parity).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilamentProfile {
+    // Basic Info & Thermal
     pub vendor: String,
     pub name: String,
     pub material: String,
@@ -776,13 +777,46 @@ pub struct FilamentProfile {
     pub cost_per_kg: f32,
     pub nozzle_temp: f32,
     pub first_layer_nozzle_temp: f32,
+    pub recommended_nozzle_min: f32,
+    pub recommended_nozzle_max: f32,
     pub bed_temp: f32,
     pub first_layer_bed_temp: f32,
+    pub chamber_temp: f32,
+    pub softening_temp: f32,
+    pub idle_temp: f32,
     pub flow_ratio: f32,
     pub max_volumetric_speed: f32,
-    pub fan_percent: f32,
+    pub pressure_advance_enabled: bool,
     pub pressure_advance: f32,
     pub shrinkage_xy_pct: f32,
+    pub shrinkage_z_pct: f32,
+    // Cooling
+    pub fan_percent: f32,
+    pub min_fan_speed_pct: f32,
+    pub fan_min_layer_time_s: f32,
+    pub fan_max_layer_time_s: f32,
+    pub no_cooling_first_layers: usize,
+    pub full_fan_speed_at_layer: usize,
+    pub keep_fan_always_on: bool,
+    pub slow_down_for_layer_cooling: bool,
+    pub slow_down_min_speed: f32,
+    pub overhang_fan_speed_pct: f32,
+    pub aux_part_fan_pct: f32,
+    pub exhaust_fan_pct: f32,
+    // Setting Overrides (per-filament retraction / Z-hop / wipe overrides)
+    pub override_retraction: bool,
+    pub retraction_length_override: f32,
+    pub retraction_speed_override: f32,
+    pub deretraction_speed_override: f32,
+    pub z_hop_override: f32,
+    pub wipe_distance_override: f32,
+    // Multimaterial
+    pub minimal_purge_on_wipe_tower: f32,
+    pub cooling_moves: usize,
+    pub ramming_volume_mm3: f32,
+    // Filament G-code
+    pub filament_start_gcode: String,
+    pub filament_end_gcode: String,
 }
 
 impl FilamentProfile {
@@ -803,16 +837,33 @@ impl FilamentProfile {
             || (self.first_layer_nozzle_temp - other.first_layer_nozzle_temp).abs() > 0.05
             || (self.bed_temp - other.bed_temp).abs() > 0.05
             || (self.first_layer_bed_temp - other.first_layer_bed_temp).abs() > 0.05
+            || (self.chamber_temp - other.chamber_temp).abs() > 0.05
+            || (self.softening_temp - other.softening_temp).abs() > 0.05
+            || (self.idle_temp - other.idle_temp).abs() > 0.05
             || (self.flow_ratio - other.flow_ratio).abs() > 0.0005
             || (self.max_volumetric_speed - other.max_volumetric_speed).abs() > 0.05
             || (self.fan_percent - other.fan_percent).abs() > 0.05
+            || (self.min_fan_speed_pct - other.min_fan_speed_pct).abs() > 0.05
+            || (self.overhang_fan_speed_pct - other.overhang_fan_speed_pct).abs() > 0.05
+            || (self.aux_part_fan_pct - other.aux_part_fan_pct).abs() > 0.05
+            || (self.exhaust_fan_pct - other.exhaust_fan_pct).abs() > 0.05
+            || self.no_cooling_first_layers != other.no_cooling_first_layers
+            || self.full_fan_speed_at_layer != other.full_fan_speed_at_layer
+            || self.keep_fan_always_on != other.keep_fan_always_on
+            || self.slow_down_for_layer_cooling != other.slow_down_for_layer_cooling
+            || self.pressure_advance_enabled != other.pressure_advance_enabled
             || (self.pressure_advance - other.pressure_advance).abs() > 0.0002
             || (self.shrinkage_xy_pct - other.shrinkage_xy_pct).abs() > 0.005
+            || (self.shrinkage_z_pct - other.shrinkage_z_pct).abs() > 0.005
+            || self.override_retraction != other.override_retraction
+            || (self.retraction_length_override - other.retraction_length_override).abs() > 0.01
+            || self.filament_start_gcode != other.filament_start_gcode
+            || self.filament_end_gcode != other.filament_end_gcode
     }
 
-    /// Comprehensive alphabetically sorted database of 115+ real-world filaments across brands.
+    /// Comprehensive alphabetically sorted database of 155 real-world filaments across brands.
     pub fn presets() -> Vec<Self> {
-        let mut list = Vec::with_capacity(125);
+        let mut list = Vec::with_capacity(160);
         let mut add = |vendor: &str,
                        name: &str,
                        material: &str,
@@ -828,6 +879,73 @@ impl FilamentProfile {
                        fan: f32,
                        pa: f32,
                        shrink: f32| {
+            let mat = material.to_ascii_uppercase();
+            let is_tpu = mat.contains("TPU") || mat.contains("TPE");
+            let is_pla = mat.starts_with("PLA");
+            let is_petg = mat.starts_with("PETG");
+            let is_abs_asa = mat.starts_with("ABS") || mat.starts_with("ASA");
+            let is_pa = mat.starts_with("PA");
+            let is_pc = mat.starts_with("PC");
+            let is_pps = mat.starts_with("PPS");
+            let is_pet_cf = mat.starts_with("PET-CF");
+
+            let softening_temp = if is_pps {
+                180.0
+            } else if is_pc {
+                130.0
+            } else if is_pa {
+                110.0
+            } else if mat.starts_with("ASA") {
+                100.0
+            } else if is_abs_asa {
+                95.0
+            } else if is_pet_cf {
+                85.0
+            } else if is_petg {
+                75.0
+            } else if is_tpu {
+                45.0
+            } else {
+                55.0
+            };
+
+            let chamber_temp = if is_pps {
+                65.0
+            } else if is_pa || is_pc || is_pet_cf {
+                55.0
+            } else if is_abs_asa {
+                50.0
+            } else if is_petg {
+                30.0
+            } else {
+                0.0
+            };
+
+            let shrinkage_z_pct = if is_abs_asa || is_pc { 99.7 } else { 100.0 };
+
+            let (min_fan, no_cool_layers, full_fan_layer, keep_on, slow_min, overhang_fan, aux_fan, exhaust_fan) =
+                if is_pla {
+                    ((fan * 0.65).round(), 1, 3, true, 20.0, 100.0, 70.0, 70.0)
+                } else if is_petg {
+                    ((fan * 0.45).round(), 3, 5, true, 18.0, 80.0, 20.0, 50.0)
+                } else if is_tpu {
+                    ((fan * 0.5).round(), 2, 4, true, 12.0, 80.0, 0.0, 50.0)
+                } else if is_abs_asa {
+                    (10.0, 4, 6, false, 10.0, 50.0, 0.0, 20.0)
+                } else if is_pa || is_pc || is_pps || is_pet_cf {
+                    (0.0, 4, 6, false, 10.0, 35.0, 0.0, 15.0)
+                } else {
+                    ((fan * 0.6).round(), 1, 3, true, 15.0, 90.0, 40.0, 50.0)
+                };
+
+            let (fan_min_t, fan_max_t) = if is_pla {
+                (10.0, 60.0)
+            } else if is_petg || is_tpu {
+                (15.0, 45.0)
+            } else {
+                (20.0, 45.0)
+            };
+
             list.push(Self {
                 vendor: vendor.to_string(),
                 name: name.to_string(),
@@ -840,13 +958,42 @@ impl FilamentProfile {
                 cost_per_kg: cost,
                 nozzle_temp: nozzle,
                 first_layer_nozzle_temp: (nozzle + 5.0).min(340.0),
+                recommended_nozzle_min: (nozzle - 15.0).max(175.0),
+                recommended_nozzle_max: (nozzle + 20.0).min(360.0),
                 bed_temp: bed,
                 first_layer_bed_temp: bed,
+                chamber_temp,
+                softening_temp,
+                idle_temp: 0.0,
                 flow_ratio: flow,
                 max_volumetric_speed: vol,
-                fan_percent: fan,
+                pressure_advance_enabled: pa > 0.0001,
                 pressure_advance: pa,
                 shrinkage_xy_pct: shrink,
+                shrinkage_z_pct,
+                fan_percent: fan,
+                min_fan_speed_pct: min_fan,
+                fan_min_layer_time_s: fan_min_t,
+                fan_max_layer_time_s: fan_max_t,
+                no_cooling_first_layers: no_cool_layers,
+                full_fan_speed_at_layer: full_fan_layer,
+                keep_fan_always_on: keep_on,
+                slow_down_for_layer_cooling: true,
+                slow_down_min_speed: slow_min,
+                overhang_fan_speed_pct: overhang_fan,
+                aux_part_fan_pct: aux_fan,
+                exhaust_fan_pct: exhaust_fan,
+                override_retraction: is_tpu,
+                retraction_length_override: if is_tpu { 0.4 } else { 0.8 },
+                retraction_speed_override: if is_tpu { 20.0 } else { 35.0 },
+                deretraction_speed_override: if is_tpu { 20.0 } else { 35.0 },
+                z_hop_override: if is_tpu { 0.0 } else { 0.4 },
+                wipe_distance_override: if is_tpu { 0.0 } else { 2.0 },
+                minimal_purge_on_wipe_tower: if abrasive || is_petg { 25.0 } else { 15.0 },
+                cooling_moves: if is_petg || is_abs_asa || is_pa { 2 } else { 1 },
+                ramming_volume_mm3: 10.0,
+                filament_start_gcode: "; Filament start G-code".to_string(),
+                filament_end_gcode: "; Filament end G-code".to_string(),
             });
         };
 
@@ -1888,6 +2035,570 @@ pub enum CalibrationHook {
     },
 }
 
+// ============================================================================
+// Persistent user overrides (`~/.config/ferrislicer/{printers,filaments}_overrides.ini`)
+// ============================================================================
+
+fn escape_ini_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_ini_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn config_dir() -> Option<std::path::PathBuf> {
+    if let Some(h) = std::env::var_os("HOME") {
+        return Some(std::path::PathBuf::from(h).join(".config").join("ferrislicer"));
+    }
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("ferrislicer"))
+}
+
+pub fn printers_overrides_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("printers_overrides.ini"))
+}
+
+pub fn filaments_overrides_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("filaments_overrides.ini"))
+}
+
+impl PrinterProfile {
+    /// Returns true if any user-editable printer setting differs from `other`.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        (self.build_volume.x - other.build_volume.x).abs() > 0.05
+            || (self.build_volume.y - other.build_volume.y).abs() > 0.05
+            || (self.build_volume.z - other.build_volume.z).abs() > 0.05
+            || self.kinematics != other.kinematics
+            || self.gcode_flavor != other.gcode_flavor
+            || self.bed_shape != other.bed_shape
+            || self.extruder_type != other.extruder_type
+            || self.nozzle_type != other.nozzle_type
+            || self.enclosed != other.enclosed
+            || (self.nozzle_diameter - other.nozzle_diameter).abs() > 0.005
+            || (self.z_offset - other.z_offset).abs() > 0.001
+            || (self.max_nozzle_temp - other.max_nozzle_temp).abs() > 0.05
+            || (self.max_bed_temp - other.max_bed_temp).abs() > 0.05
+            || (self.chamber_temp - other.chamber_temp).abs() > 0.05
+            || (self.max_speed_mm_s - other.max_speed_mm_s).abs() > 0.05
+            || (self.max_speed_z - other.max_speed_z).abs() > 0.05
+            || (self.max_speed_e - other.max_speed_e).abs() > 0.05
+            || (self.max_accel_mm_s2 - other.max_accel_mm_s2).abs() > 0.5
+            || (self.max_accel_z - other.max_accel_z).abs() > 0.5
+            || (self.max_accel_e - other.max_accel_e).abs() > 0.5
+            || (self.max_accel_extruding - other.max_accel_extruding).abs() > 0.5
+            || (self.max_accel_retracting - other.max_accel_retracting).abs() > 0.5
+            || (self.max_accel_travel - other.max_accel_travel).abs() > 0.5
+            || (self.max_jerk_xy - other.max_jerk_xy).abs() > 0.05
+            || (self.max_jerk_z - other.max_jerk_z).abs() > 0.05
+            || (self.max_jerk_e - other.max_jerk_e).abs() > 0.05
+            || (self.max_junction_deviation - other.max_junction_deviation).abs() > 0.001
+            || (self.min_layer_height - other.min_layer_height).abs() > 0.002
+            || (self.max_layer_height - other.max_layer_height).abs() > 0.002
+            || (self.retraction_length - other.retraction_length).abs() > 0.01
+            || (self.retraction_speed - other.retraction_speed).abs() > 0.1
+            || (self.deretraction_speed - other.deretraction_speed).abs() > 0.1
+            || (self.retract_restart_extra - other.retract_restart_extra).abs() > 0.005
+            || (self.retract_before_wipe_pct - other.retract_before_wipe_pct).abs() > 0.1
+            || (self.retract_lift_above - other.retract_lift_above).abs() > 0.01
+            || (self.retract_length_toolchange - other.retract_length_toolchange).abs() > 0.05
+            || (self.z_hop - other.z_hop).abs() > 0.005
+            || self.z_hop_type != other.z_hop_type
+            || self.wipe_while_retracting != other.wipe_while_retracting
+            || (self.wipe_distance - other.wipe_distance).abs() > 0.01
+            || self.retract_on_layer_change != other.retract_on_layer_change
+            || (self.min_travel_before_retract - other.min_travel_before_retract).abs() > 0.01
+            || self.has_auxiliary_fan != other.has_auxiliary_fan
+            || self.support_chamber_temp_control != other.support_chamber_temp_control
+            || self.support_air_filtration != other.support_air_filtration
+            || self.adaptive_bed_mesh != other.adaptive_bed_mesh
+            || (self.extruder_clearance_radius - other.extruder_clearance_radius).abs() > 0.1
+            || (self.extruder_clearance_height - other.extruder_clearance_height).abs() > 0.1
+            || self.extruder_count != other.extruder_count
+            || self.single_extruder_multi_material != other.single_extruder_multi_material
+            || self.use_relative_e != other.use_relative_e
+            || self.use_firmware_retraction != other.use_firmware_retraction
+            || self.emit_machine_limits_to_gcode != other.emit_machine_limits_to_gcode
+            || self.disable_m73 != other.disable_m73
+            || self.emit_thumbnails != other.emit_thumbnails
+            || self.thumbnail_format != other.thumbnail_format
+            || self.thumbnail_sizes != other.thumbnail_sizes
+            || self.machine_start_gcode != other.machine_start_gcode
+            || self.machine_end_gcode != other.machine_end_gcode
+            || self.first_layer_gcode != other.first_layer_gcode
+            || self.before_layer_change_gcode != other.before_layer_change_gcode
+            || self.layer_change_gcode != other.layer_change_gcode
+            || self.tool_change_gcode != other.tool_change_gcode
+            || self.timelapse_gcode != other.timelapse_gcode
+            || self.pause_gcode != other.pause_gcode
+    }
+
+    /// Serialize only printers that differ from their factory defaults.
+    pub fn serialize_overrides(printers: &[Self]) -> String {
+        use std::fmt::Write as _;
+        let defaults = Self::presets();
+        let mut out = String::from("# FerriSlicer user printer overrides\n");
+        for p in printers {
+            let is_mod = defaults
+                .iter()
+                .find(|d| d.vendor == p.vendor && d.name == p.name)
+                .map_or(true, |d| p.differs_from(d));
+            if !is_mod {
+                continue;
+            }
+            let _ = writeln!(out, "\n[{}|{}]", p.vendor, p.name);
+            let _ = writeln!(out, "build_x={}", p.build_volume.x);
+            let _ = writeln!(out, "build_y={}", p.build_volume.y);
+            let _ = writeln!(out, "build_z={}", p.build_volume.z);
+            let _ = writeln!(out, "kinematics={:?}", p.kinematics);
+            let _ = writeln!(out, "gcode_flavor={:?}", p.gcode_flavor);
+            let _ = writeln!(out, "bed_shape={:?}", p.bed_shape);
+            let _ = writeln!(out, "extruder_type={:?}", p.extruder_type);
+            let _ = writeln!(out, "nozzle_type={:?}", p.nozzle_type);
+            let _ = writeln!(out, "enclosed={}", p.enclosed);
+            let _ = writeln!(out, "nozzle_diameter={}", p.nozzle_diameter);
+            let _ = writeln!(out, "z_offset={}", p.z_offset);
+            let _ = writeln!(out, "max_nozzle_temp={}", p.max_nozzle_temp);
+            let _ = writeln!(out, "max_bed_temp={}", p.max_bed_temp);
+            let _ = writeln!(out, "chamber_temp={}", p.chamber_temp);
+            let _ = writeln!(out, "max_speed_mm_s={}", p.max_speed_mm_s);
+            let _ = writeln!(out, "max_speed_z={}", p.max_speed_z);
+            let _ = writeln!(out, "max_speed_e={}", p.max_speed_e);
+            let _ = writeln!(out, "max_accel_mm_s2={}", p.max_accel_mm_s2);
+            let _ = writeln!(out, "max_accel_z={}", p.max_accel_z);
+            let _ = writeln!(out, "max_accel_e={}", p.max_accel_e);
+            let _ = writeln!(out, "max_accel_extruding={}", p.max_accel_extruding);
+            let _ = writeln!(out, "max_accel_retracting={}", p.max_accel_retracting);
+            let _ = writeln!(out, "max_accel_travel={}", p.max_accel_travel);
+            let _ = writeln!(out, "max_jerk_xy={}", p.max_jerk_xy);
+            let _ = writeln!(out, "max_jerk_z={}", p.max_jerk_z);
+            let _ = writeln!(out, "max_jerk_e={}", p.max_jerk_e);
+            let _ = writeln!(out, "max_junction_deviation={}", p.max_junction_deviation);
+            let _ = writeln!(out, "min_layer_height={}", p.min_layer_height);
+            let _ = writeln!(out, "max_layer_height={}", p.max_layer_height);
+            let _ = writeln!(out, "retraction_length={}", p.retraction_length);
+            let _ = writeln!(out, "retraction_speed={}", p.retraction_speed);
+            let _ = writeln!(out, "deretraction_speed={}", p.deretraction_speed);
+            let _ = writeln!(out, "retract_restart_extra={}", p.retract_restart_extra);
+            let _ = writeln!(out, "retract_before_wipe_pct={}", p.retract_before_wipe_pct);
+            let _ = writeln!(out, "retract_lift_above={}", p.retract_lift_above);
+            let _ = writeln!(out, "retract_length_toolchange={}", p.retract_length_toolchange);
+            let _ = writeln!(out, "z_hop={}", p.z_hop);
+            let _ = writeln!(out, "z_hop_type={:?}", p.z_hop_type);
+            let _ = writeln!(out, "wipe_while_retracting={}", p.wipe_while_retracting);
+            let _ = writeln!(out, "wipe_distance={}", p.wipe_distance);
+            let _ = writeln!(out, "retract_on_layer_change={}", p.retract_on_layer_change);
+            let _ = writeln!(out, "min_travel_before_retract={}", p.min_travel_before_retract);
+            let _ = writeln!(out, "has_auxiliary_fan={}", p.has_auxiliary_fan);
+            let _ = writeln!(out, "support_chamber_temp_control={}", p.support_chamber_temp_control);
+            let _ = writeln!(out, "support_air_filtration={}", p.support_air_filtration);
+            let _ = writeln!(out, "adaptive_bed_mesh={}", p.adaptive_bed_mesh);
+            let _ = writeln!(out, "extruder_clearance_radius={}", p.extruder_clearance_radius);
+            let _ = writeln!(out, "extruder_clearance_height={}", p.extruder_clearance_height);
+            let _ = writeln!(out, "extruder_count={}", p.extruder_count);
+            let _ = writeln!(out, "single_extruder_multi_material={}", p.single_extruder_multi_material);
+            let _ = writeln!(out, "use_relative_e={}", p.use_relative_e);
+            let _ = writeln!(out, "use_firmware_retraction={}", p.use_firmware_retraction);
+            let _ = writeln!(out, "emit_machine_limits_to_gcode={}", p.emit_machine_limits_to_gcode);
+            let _ = writeln!(out, "disable_m73={}", p.disable_m73);
+            let _ = writeln!(out, "emit_thumbnails={}", p.emit_thumbnails);
+            let _ = writeln!(out, "thumbnail_format={:?}", p.thumbnail_format);
+            let sizes_str: Vec<String> = p
+                .thumbnail_sizes
+                .iter()
+                .map(|(w, h)| format!("{w}x{h}"))
+                .collect();
+            let _ = writeln!(out, "thumbnail_sizes={}", sizes_str.join(","));
+            let _ = writeln!(out, "machine_start_gcode={}", escape_ini_val(&p.machine_start_gcode));
+            let _ = writeln!(out, "machine_end_gcode={}", escape_ini_val(&p.machine_end_gcode));
+            let _ = writeln!(out, "first_layer_gcode={}", escape_ini_val(&p.first_layer_gcode));
+            let _ = writeln!(out, "before_layer_change_gcode={}", escape_ini_val(&p.before_layer_change_gcode));
+            let _ = writeln!(out, "layer_change_gcode={}", escape_ini_val(&p.layer_change_gcode));
+            let _ = writeln!(out, "tool_change_gcode={}", escape_ini_val(&p.tool_change_gcode));
+            let _ = writeln!(out, "timelapse_gcode={}", escape_ini_val(&p.timelapse_gcode));
+            let _ = writeln!(out, "pause_gcode={}", escape_ini_val(&p.pause_gcode));
+        }
+        out
+    }
+
+    /// Apply persisted INI overrides (and custom user copies) onto a Vec of printers.
+    pub fn apply_overrides_str(printers: &mut Vec<Self>, text: &str) {
+        let mut cur_idx: Option<usize> = None;
+        let mut added_custom = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                cur_idx = section.split_once('|').map(|(v, n)| {
+                    if let Some(idx) = printers.iter().position(|p| p.vendor == v && p.name == n) {
+                        idx
+                    } else {
+                        let mut custom = printers
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| Self::presets().remove(0));
+                        custom.vendor = v.to_string();
+                        custom.name = n.to_string();
+                        printers.push(custom);
+                        added_custom = true;
+                        printers.len() - 1
+                    }
+                });
+                continue;
+            }
+            let Some(idx) = cur_idx else { continue };
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let p = &mut printers[idx];
+            match k {
+                "build_x" => { if let Ok(x) = v.parse() { p.build_volume.x = x; } }
+                "build_y" => { if let Ok(y) = v.parse() { p.build_volume.y = y; } }
+                "build_z" => { if let Ok(z) = v.parse() { p.build_volume.z = z; } }
+                "kinematics" => p.kinematics = match v {
+                    "CoreXY" => Kinematics::CoreXY,
+                    "BedSlinger" => Kinematics::BedSlinger,
+                    "CoreXZ" => Kinematics::CoreXZ,
+                    "IDEX" => Kinematics::IDEX,
+                    "Delta" => Kinematics::Delta,
+                    _ => p.kinematics,
+                },
+                "gcode_flavor" => p.gcode_flavor = match v {
+                    "Klipper" => GcodeFlavor::Klipper,
+                    "Marlin" => GcodeFlavor::Marlin,
+                    "Bambu" => GcodeFlavor::Bambu,
+                    _ => p.gcode_flavor,
+                },
+                "bed_shape" => p.bed_shape = match v {
+                    "Circular" => BedShape::Circular,
+                    "Rectangular" => BedShape::Rectangular,
+                    _ => p.bed_shape,
+                },
+                "extruder_type" => p.extruder_type = match v {
+                    "DirectDrive" => ExtruderType::DirectDrive,
+                    "Bowden" => ExtruderType::Bowden,
+                    _ => p.extruder_type,
+                },
+                "nozzle_type" => p.nozzle_type = match v {
+                    "Brass" => NozzleType::Brass,
+                    "StainlessSteel" => NozzleType::StainlessSteel,
+                    "HardenedSteel" => NozzleType::HardenedSteel,
+                    "TungstenCarbide" => NozzleType::TungstenCarbide,
+                    _ => p.nozzle_type,
+                },
+                "enclosed" => { if let Ok(b) = v.parse() { p.enclosed = b; } }
+                "nozzle_diameter" => { if let Ok(x) = v.parse() { p.nozzle_diameter = x; } }
+                "z_offset" => { if let Ok(x) = v.parse() { p.z_offset = x; } }
+                "max_nozzle_temp" => { if let Ok(x) = v.parse() { p.max_nozzle_temp = x; } }
+                "max_bed_temp" => { if let Ok(x) = v.parse() { p.max_bed_temp = x; } }
+                "chamber_temp" => { if let Ok(x) = v.parse() { p.chamber_temp = x; } }
+                "max_speed_mm_s" => { if let Ok(x) = v.parse() { p.max_speed_mm_s = x; } }
+                "max_speed_z" => { if let Ok(x) = v.parse() { p.max_speed_z = x; } }
+                "max_speed_e" => { if let Ok(x) = v.parse() { p.max_speed_e = x; } }
+                "max_accel_mm_s2" => { if let Ok(x) = v.parse() { p.max_accel_mm_s2 = x; } }
+                "max_accel_z" => { if let Ok(x) = v.parse() { p.max_accel_z = x; } }
+                "max_accel_e" => { if let Ok(x) = v.parse() { p.max_accel_e = x; } }
+                "max_accel_extruding" => { if let Ok(x) = v.parse() { p.max_accel_extruding = x; } }
+                "max_accel_retracting" => { if let Ok(x) = v.parse() { p.max_accel_retracting = x; } }
+                "max_accel_travel" => { if let Ok(x) = v.parse() { p.max_accel_travel = x; } }
+                "max_jerk_xy" => { if let Ok(x) = v.parse() { p.max_jerk_xy = x; } }
+                "max_jerk_z" => { if let Ok(x) = v.parse() { p.max_jerk_z = x; } }
+                "max_jerk_e" => { if let Ok(x) = v.parse() { p.max_jerk_e = x; } }
+                "max_junction_deviation" => { if let Ok(x) = v.parse() { p.max_junction_deviation = x; } }
+                "min_layer_height" => { if let Ok(x) = v.parse() { p.min_layer_height = x; } }
+                "max_layer_height" => { if let Ok(x) = v.parse() { p.max_layer_height = x; } }
+                "retraction_length" => { if let Ok(x) = v.parse() { p.retraction_length = x; } }
+                "retraction_speed" => { if let Ok(x) = v.parse() { p.retraction_speed = x; } }
+                "deretraction_speed" => { if let Ok(x) = v.parse() { p.deretraction_speed = x; } }
+                "retract_restart_extra" => { if let Ok(x) = v.parse() { p.retract_restart_extra = x; } }
+                "retract_before_wipe_pct" => { if let Ok(x) = v.parse() { p.retract_before_wipe_pct = x; } }
+                "retract_lift_above" => { if let Ok(x) = v.parse() { p.retract_lift_above = x; } }
+                "retract_length_toolchange" => { if let Ok(x) = v.parse() { p.retract_length_toolchange = x; } }
+                "z_hop" => { if let Ok(x) = v.parse() { p.z_hop = x; } }
+                "z_hop_type" => p.z_hop_type = match v {
+                    "Auto" => ZHopType::Auto,
+                    "Normal" => ZHopType::Normal,
+                    "Slope" => ZHopType::Slope,
+                    "Spiral" => ZHopType::Spiral,
+                    _ => p.z_hop_type,
+                },
+                "wipe_while_retracting" => { if let Ok(b) = v.parse() { p.wipe_while_retracting = b; } }
+                "wipe_distance" => { if let Ok(x) = v.parse() { p.wipe_distance = x; } }
+                "retract_on_layer_change" => { if let Ok(b) = v.parse() { p.retract_on_layer_change = b; } }
+                "min_travel_before_retract" => { if let Ok(x) = v.parse() { p.min_travel_before_retract = x; } }
+                "has_auxiliary_fan" => { if let Ok(b) = v.parse() { p.has_auxiliary_fan = b; } }
+                "support_chamber_temp_control" => { if let Ok(b) = v.parse() { p.support_chamber_temp_control = b; } }
+                "support_air_filtration" => { if let Ok(b) = v.parse() { p.support_air_filtration = b; } }
+                "adaptive_bed_mesh" => { if let Ok(b) = v.parse() { p.adaptive_bed_mesh = b; } }
+                "extruder_clearance_radius" => { if let Ok(x) = v.parse() { p.extruder_clearance_radius = x; } }
+                "extruder_clearance_height" => { if let Ok(x) = v.parse() { p.extruder_clearance_height = x; } }
+                "extruder_count" => { if let Ok(x) = v.parse() { p.extruder_count = x; } }
+                "single_extruder_multi_material" => { if let Ok(b) = v.parse() { p.single_extruder_multi_material = b; } }
+                "use_relative_e" => { if let Ok(b) = v.parse() { p.use_relative_e = b; } }
+                "use_firmware_retraction" => { if let Ok(b) = v.parse() { p.use_firmware_retraction = b; } }
+                "emit_machine_limits_to_gcode" => { if let Ok(b) = v.parse() { p.emit_machine_limits_to_gcode = b; } }
+                "disable_m73" => { if let Ok(b) = v.parse() { p.disable_m73 = b; } }
+                "emit_thumbnails" => { if let Ok(b) = v.parse() { p.emit_thumbnails = b; } }
+                "thumbnail_format" => p.thumbnail_format = match v {
+                    "Png" => ThumbnailFormat::Png,
+                    "ColPic" => ThumbnailFormat::ColPic,
+                    "ColPicAndPng" => ThumbnailFormat::ColPicAndPng,
+                    _ => p.thumbnail_format,
+                },
+                "thumbnail_sizes" => {
+                    let parsed: Vec<(u32, u32)> = v
+                        .split(',')
+                        .filter_map(|tok| {
+                            let (w, h) = tok.trim().split_once('x')?;
+                            Some((w.parse().ok()?, h.parse().ok()?))
+                        })
+                        .collect();
+                    if !parsed.is_empty() {
+                        p.thumbnail_sizes = parsed;
+                    }
+                }
+                "machine_start_gcode" => p.machine_start_gcode = unescape_ini_val(v),
+                "machine_end_gcode" => p.machine_end_gcode = unescape_ini_val(v),
+                "first_layer_gcode" => p.first_layer_gcode = unescape_ini_val(v),
+                "before_layer_change_gcode" => p.before_layer_change_gcode = unescape_ini_val(v),
+                "layer_change_gcode" => p.layer_change_gcode = unescape_ini_val(v),
+                "tool_change_gcode" => p.tool_change_gcode = unescape_ini_val(v),
+                "timelapse_gcode" => p.timelapse_gcode = unescape_ini_val(v),
+                "pause_gcode" => p.pause_gcode = unescape_ini_val(v),
+                _ => {}
+            }
+        }
+        if added_custom {
+            printers.sort_by(|a, b| {
+                a.display_name()
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name().to_ascii_lowercase())
+            });
+        }
+    }
+
+    pub fn load_overrides_into(printers: &mut Vec<Self>) {
+        if let Some(path) = printers_overrides_path() {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                Self::apply_overrides_str(printers, &text);
+            }
+        }
+    }
+
+    pub fn save_overrides(printers: &[Self]) {
+        if let Some(path) = printers_overrides_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, Self::serialize_overrides(printers));
+        }
+    }
+}
+
+impl FilamentProfile {
+    /// Serialize only filaments that differ from their factory defaults.
+    pub fn serialize_overrides(filaments: &[Self]) -> String {
+        use std::fmt::Write as _;
+        let defaults = Self::presets();
+        let mut out = String::from("# FerriSlicer user filament overrides\n");
+        for f in filaments {
+            let is_mod = defaults
+                .iter()
+                .find(|d| d.vendor == f.vendor && d.name == f.name)
+                .map_or(true, |d| f.differs_from(d));
+            if !is_mod {
+                continue;
+            }
+            let _ = writeln!(out, "\n[{}|{}]", f.vendor, f.name);
+            let _ = writeln!(out, "material={}", escape_ini_val(&f.material));
+            let _ = writeln!(out, "color={},{},{}", f.color[0], f.color[1], f.color[2]);
+            let _ = writeln!(out, "needs_enclosure={}", f.needs_enclosure);
+            let _ = writeln!(out, "abrasive={}", f.abrasive);
+            let _ = writeln!(out, "diameter_mm={}", f.diameter_mm);
+            let _ = writeln!(out, "density_g_cm3={}", f.density_g_cm3);
+            let _ = writeln!(out, "cost_per_kg={}", f.cost_per_kg);
+            let _ = writeln!(out, "nozzle_temp={}", f.nozzle_temp);
+            let _ = writeln!(out, "first_layer_nozzle_temp={}", f.first_layer_nozzle_temp);
+            let _ = writeln!(out, "recommended_nozzle_min={}", f.recommended_nozzle_min);
+            let _ = writeln!(out, "recommended_nozzle_max={}", f.recommended_nozzle_max);
+            let _ = writeln!(out, "bed_temp={}", f.bed_temp);
+            let _ = writeln!(out, "first_layer_bed_temp={}", f.first_layer_bed_temp);
+            let _ = writeln!(out, "chamber_temp={}", f.chamber_temp);
+            let _ = writeln!(out, "softening_temp={}", f.softening_temp);
+            let _ = writeln!(out, "idle_temp={}", f.idle_temp);
+            let _ = writeln!(out, "flow_ratio={}", f.flow_ratio);
+            let _ = writeln!(out, "max_volumetric_speed={}", f.max_volumetric_speed);
+            let _ = writeln!(out, "pressure_advance_enabled={}", f.pressure_advance_enabled);
+            let _ = writeln!(out, "pressure_advance={}", f.pressure_advance);
+            let _ = writeln!(out, "shrinkage_xy_pct={}", f.shrinkage_xy_pct);
+            let _ = writeln!(out, "shrinkage_z_pct={}", f.shrinkage_z_pct);
+            let _ = writeln!(out, "fan_percent={}", f.fan_percent);
+            let _ = writeln!(out, "min_fan_speed_pct={}", f.min_fan_speed_pct);
+            let _ = writeln!(out, "fan_min_layer_time_s={}", f.fan_min_layer_time_s);
+            let _ = writeln!(out, "fan_max_layer_time_s={}", f.fan_max_layer_time_s);
+            let _ = writeln!(out, "no_cooling_first_layers={}", f.no_cooling_first_layers);
+            let _ = writeln!(out, "full_fan_speed_at_layer={}", f.full_fan_speed_at_layer);
+            let _ = writeln!(out, "keep_fan_always_on={}", f.keep_fan_always_on);
+            let _ = writeln!(out, "slow_down_for_layer_cooling={}", f.slow_down_for_layer_cooling);
+            let _ = writeln!(out, "slow_down_min_speed={}", f.slow_down_min_speed);
+            let _ = writeln!(out, "overhang_fan_speed_pct={}", f.overhang_fan_speed_pct);
+            let _ = writeln!(out, "aux_part_fan_pct={}", f.aux_part_fan_pct);
+            let _ = writeln!(out, "exhaust_fan_pct={}", f.exhaust_fan_pct);
+            let _ = writeln!(out, "override_retraction={}", f.override_retraction);
+            let _ = writeln!(out, "retraction_length_override={}", f.retraction_length_override);
+            let _ = writeln!(out, "retraction_speed_override={}", f.retraction_speed_override);
+            let _ = writeln!(out, "deretraction_speed_override={}", f.deretraction_speed_override);
+            let _ = writeln!(out, "z_hop_override={}", f.z_hop_override);
+            let _ = writeln!(out, "wipe_distance_override={}", f.wipe_distance_override);
+            let _ = writeln!(out, "minimal_purge_on_wipe_tower={}", f.minimal_purge_on_wipe_tower);
+            let _ = writeln!(out, "cooling_moves={}", f.cooling_moves);
+            let _ = writeln!(out, "ramming_volume_mm3={}", f.ramming_volume_mm3);
+            let _ = writeln!(out, "filament_start_gcode={}", escape_ini_val(&f.filament_start_gcode));
+            let _ = writeln!(out, "filament_end_gcode={}", escape_ini_val(&f.filament_end_gcode));
+        }
+        out
+    }
+
+    /// Apply persisted INI overrides (and custom user copies) onto a Vec of filaments.
+    pub fn apply_overrides_str(filaments: &mut Vec<Self>, text: &str) {
+        let mut cur_idx: Option<usize> = None;
+        let mut added_custom = false;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                cur_idx = section.split_once('|').map(|(v, n)| {
+                    if let Some(idx) = filaments.iter().position(|f| f.vendor == v && f.name == n) {
+                        idx
+                    } else {
+                        let mut custom = filaments
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| Self::presets().remove(0));
+                        custom.vendor = v.to_string();
+                        custom.name = n.to_string();
+                        filaments.push(custom);
+                        added_custom = true;
+                        filaments.len() - 1
+                    }
+                });
+                continue;
+            }
+            let Some(idx) = cur_idx else { continue };
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let f = &mut filaments[idx];
+            match k {
+                "material" => f.material = unescape_ini_val(v),
+                "color" => {
+                    let parts: Vec<u8> = v
+                        .split(',')
+                        .filter_map(|c| c.trim().parse::<u8>().ok())
+                        .collect();
+                    if parts.len() == 3 {
+                        f.color = [parts[0], parts[1], parts[2]];
+                    }
+                }
+                "needs_enclosure" => { if let Ok(b) = v.parse() { f.needs_enclosure = b; } }
+                "abrasive" => { if let Ok(b) = v.parse() { f.abrasive = b; } }
+                "diameter_mm" => { if let Ok(x) = v.parse() { f.diameter_mm = x; } }
+                "density_g_cm3" => { if let Ok(x) = v.parse() { f.density_g_cm3 = x; } }
+                "cost_per_kg" => { if let Ok(x) = v.parse() { f.cost_per_kg = x; } }
+                "nozzle_temp" => { if let Ok(x) = v.parse() { f.nozzle_temp = x; } }
+                "first_layer_nozzle_temp" => { if let Ok(x) = v.parse() { f.first_layer_nozzle_temp = x; } }
+                "recommended_nozzle_min" => { if let Ok(x) = v.parse() { f.recommended_nozzle_min = x; } }
+                "recommended_nozzle_max" => { if let Ok(x) = v.parse() { f.recommended_nozzle_max = x; } }
+                "bed_temp" => { if let Ok(x) = v.parse() { f.bed_temp = x; } }
+                "first_layer_bed_temp" => { if let Ok(x) = v.parse() { f.first_layer_bed_temp = x; } }
+                "chamber_temp" => { if let Ok(x) = v.parse() { f.chamber_temp = x; } }
+                "softening_temp" => { if let Ok(x) = v.parse() { f.softening_temp = x; } }
+                "idle_temp" => { if let Ok(x) = v.parse() { f.idle_temp = x; } }
+                "flow_ratio" => { if let Ok(x) = v.parse() { f.flow_ratio = x; } }
+                "max_volumetric_speed" => { if let Ok(x) = v.parse() { f.max_volumetric_speed = x; } }
+                "pressure_advance_enabled" => { if let Ok(b) = v.parse() { f.pressure_advance_enabled = b; } }
+                "pressure_advance" => { if let Ok(x) = v.parse() { f.pressure_advance = x; } }
+                "shrinkage_xy_pct" => { if let Ok(x) = v.parse() { f.shrinkage_xy_pct = x; } }
+                "shrinkage_z_pct" => { if let Ok(x) = v.parse() { f.shrinkage_z_pct = x; } }
+                "fan_percent" => { if let Ok(x) = v.parse() { f.fan_percent = x; } }
+                "min_fan_speed_pct" => { if let Ok(x) = v.parse() { f.min_fan_speed_pct = x; } }
+                "fan_min_layer_time_s" => { if let Ok(x) = v.parse() { f.fan_min_layer_time_s = x; } }
+                "fan_max_layer_time_s" => { if let Ok(x) = v.parse() { f.fan_max_layer_time_s = x; } }
+                "no_cooling_first_layers" => { if let Ok(x) = v.parse() { f.no_cooling_first_layers = x; } }
+                "full_fan_speed_at_layer" => { if let Ok(x) = v.parse() { f.full_fan_speed_at_layer = x; } }
+                "keep_fan_always_on" => { if let Ok(b) = v.parse() { f.keep_fan_always_on = b; } }
+                "slow_down_for_layer_cooling" => { if let Ok(b) = v.parse() { f.slow_down_for_layer_cooling = b; } }
+                "slow_down_min_speed" => { if let Ok(x) = v.parse() { f.slow_down_min_speed = x; } }
+                "overhang_fan_speed_pct" => { if let Ok(x) = v.parse() { f.overhang_fan_speed_pct = x; } }
+                "aux_part_fan_pct" => { if let Ok(x) = v.parse() { f.aux_part_fan_pct = x; } }
+                "exhaust_fan_pct" => { if let Ok(x) = v.parse() { f.exhaust_fan_pct = x; } }
+                "override_retraction" => { if let Ok(b) = v.parse() { f.override_retraction = b; } }
+                "retraction_length_override" => { if let Ok(x) = v.parse() { f.retraction_length_override = x; } }
+                "retraction_speed_override" => { if let Ok(x) = v.parse() { f.retraction_speed_override = x; } }
+                "deretraction_speed_override" => { if let Ok(x) = v.parse() { f.deretraction_speed_override = x; } }
+                "z_hop_override" => { if let Ok(x) = v.parse() { f.z_hop_override = x; } }
+                "wipe_distance_override" => { if let Ok(x) = v.parse() { f.wipe_distance_override = x; } }
+                "minimal_purge_on_wipe_tower" => { if let Ok(x) = v.parse() { f.minimal_purge_on_wipe_tower = x; } }
+                "cooling_moves" => { if let Ok(x) = v.parse() { f.cooling_moves = x; } }
+                "ramming_volume_mm3" => { if let Ok(x) = v.parse() { f.ramming_volume_mm3 = x; } }
+                "filament_start_gcode" => f.filament_start_gcode = unescape_ini_val(v),
+                "filament_end_gcode" => f.filament_end_gcode = unescape_ini_val(v),
+                _ => {}
+            }
+        }
+        if added_custom {
+            filaments.sort_by(|a, b| {
+                a.display_name()
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name().to_ascii_lowercase())
+            });
+        }
+    }
+
+    pub fn load_overrides_into(filaments: &mut Vec<Self>) {
+        if let Some(path) = filaments_overrides_path() {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                Self::apply_overrides_str(filaments, &text);
+            }
+        }
+    }
+
+    pub fn save_overrides(filaments: &[Self]) {
+        if let Some(path) = filaments_overrides_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, Self::serialize_overrides(filaments));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,5 +2683,114 @@ mod tests {
         assert_eq!(x3.nozzle_type, NozzleType::Brass);
         assert_eq!(x3.extruder_type, ExtruderType::DirectDrive);
         assert!(x3.emit_machine_limits_to_gcode);
+    }
+
+    #[test]
+    fn filament_material_defaults_match_polymer_physics() {
+        let filaments = FilamentProfile::presets();
+        for f in &filaments {
+            assert!(f.softening_temp >= 40.0, "{} softening_temp", f.display_name());
+            assert!(f.recommended_nozzle_min < f.recommended_nozzle_max);
+            assert!(f.min_fan_speed_pct <= f.fan_percent + 0.01);
+        }
+
+        let pla = FilamentProfile::default_for("Bambu", "PLA Basic").expect("Bambu PLA Basic");
+        assert!((pla.softening_temp - 55.0).abs() < 0.1);
+        assert!((pla.aux_part_fan_pct - 70.0).abs() < 0.1);
+        assert!(pla.pressure_advance_enabled);
+        assert!(!pla.override_retraction);
+
+        let tpu = FilamentProfile::default_for("Elegoo", "TPU 95A").expect("Elegoo TPU 95A");
+        assert!(tpu.override_retraction);
+        assert!((tpu.retraction_length_override - 0.4).abs() < 0.01);
+        assert!(!tpu.pressure_advance_enabled);
+
+        let abs = FilamentProfile::default_for("Bambu", "ABS").expect("Bambu ABS");
+        assert!((abs.chamber_temp - 50.0).abs() < 0.1);
+        assert!((abs.shrinkage_z_pct - 99.7).abs() < 0.05);
+
+        let pps = FilamentProfile::default_for("Bambu", "PPS-CF").expect("Bambu PPS-CF");
+        assert!((pps.softening_temp - 180.0).abs() < 0.1);
+        assert!((pps.chamber_temp - 65.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn printer_and_filament_overrides_roundtrip_cleanly() {
+        let mut printers = PrinterProfile::presets();
+        let x3_idx = printers
+            .iter()
+            .position(|p| p.vendor == "Artillery" && p.name == "Sidewinder X3 Pro")
+            .unwrap();
+        printers[x3_idx].nozzle_diameter = 0.6;
+        printers[x3_idx].z_offset = -0.08;
+        printers[x3_idx].machine_start_gcode = "G28\nG29 ; custom mesh".to_string();
+        let p_ini = PrinterProfile::serialize_overrides(&printers);
+        assert!(p_ini.contains("[Artillery|Sidewinder X3 Pro]"));
+        assert!(!p_ini.contains("[Bambu Lab|X1-Carbon]"));
+
+        let mut fresh_printers = PrinterProfile::presets();
+        PrinterProfile::apply_overrides_str(&mut fresh_printers, &p_ini);
+        assert!((fresh_printers[x3_idx].nozzle_diameter - 0.6).abs() < 0.001);
+        assert!((fresh_printers[x3_idx].z_offset + 0.08).abs() < 0.001);
+        assert_eq!(fresh_printers[x3_idx].machine_start_gcode, "G28\nG29 ; custom mesh");
+
+        let mut filaments = FilamentProfile::presets();
+        let petg_idx = filaments
+            .iter()
+            .position(|f| f.vendor == "Elegoo" && f.name == "Rapid PETG")
+            .unwrap();
+        filaments[petg_idx].nozzle_temp = 248.0;
+        filaments[petg_idx].aux_part_fan_pct = 35.0;
+        filaments[petg_idx].filament_start_gcode = "; PETG line 1\n; PETG line 2".to_string();
+        let f_ini = FilamentProfile::serialize_overrides(&filaments);
+        assert!(f_ini.contains("[Elegoo|Rapid PETG]"));
+        assert!(!f_ini.contains("[Bambu|PLA Basic]"));
+
+        let mut fresh_filaments = FilamentProfile::presets();
+        FilamentProfile::apply_overrides_str(&mut fresh_filaments, &f_ini);
+        assert!((fresh_filaments[petg_idx].nozzle_temp - 248.0).abs() < 0.01);
+        assert!((fresh_filaments[petg_idx].aux_part_fan_pct - 35.0).abs() < 0.01);
+        assert_eq!(
+            fresh_filaments[petg_idx].filament_start_gcode,
+            "; PETG line 1\n; PETG line 2"
+        );
+
+        // Verify duplicating a modified profile keeps BOTH the modified original and the custom copy
+        let mut p_copy = printers[x3_idx].clone();
+        p_copy.name = "Sidewinder X3 Pro (0.6mm)".to_string();
+        p_copy.z_offset = 0.05;
+        printers.push(p_copy);
+        let p_ini_both = PrinterProfile::serialize_overrides(&printers);
+        let mut reload_p = PrinterProfile::presets();
+        PrinterProfile::apply_overrides_str(&mut reload_p, &p_ini_both);
+        let orig_p = reload_p
+            .iter()
+            .find(|p| p.vendor == "Artillery" && p.name == "Sidewinder X3 Pro")
+            .unwrap();
+        let copy_p = reload_p
+            .iter()
+            .find(|p| p.vendor == "Artillery" && p.name == "Sidewinder X3 Pro (0.6mm)")
+            .unwrap();
+        assert!((orig_p.z_offset + 0.08).abs() < 0.001);
+        assert!((copy_p.z_offset - 0.05).abs() < 0.001);
+
+        let mut f_copy = filaments[petg_idx].clone();
+        f_copy.name = "Rapid PETG (Fast)".to_string();
+        f_copy.nozzle_temp = 255.0;
+        filaments.push(f_copy);
+        let f_ini_both = FilamentProfile::serialize_overrides(&filaments);
+        let mut reload_f = FilamentProfile::presets();
+        FilamentProfile::apply_overrides_str(&mut reload_f, &f_ini_both);
+        let orig_f = reload_f
+            .iter()
+            .find(|f| f.vendor == "Elegoo" && f.name == "Rapid PETG")
+            .unwrap();
+        let copy_f = reload_f
+            .iter()
+            .find(|f| f.vendor == "Elegoo" && f.name == "Rapid PETG (Fast)")
+            .unwrap();
+        assert!((orig_f.nozzle_temp - 248.0).abs() < 0.01);
+        assert!((copy_f.nozzle_temp - 255.0).abs() < 0.01);
+        assert_eq!(copy_f.material, "PETG");
     }
 }

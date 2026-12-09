@@ -48,17 +48,17 @@ fn build_app_icon() -> egui::IconData {
             if alpha <= 0.001 {
                 continue;
             }
-            // Deep cobalt-slate gradient background with subtle top rim sheen
+            // Deep forged charcoal-copper gradient background with warm top rim sheen
             let t = ((py + half) / (2.0 * half)).clamp(0.0, 1.0);
-            let mut r = 24.0 + (16.0 - 24.0) * t;
-            let mut g = 52.0 + (26.0 - 52.0) * t;
-            let mut b = 96.0 + (46.0 - 96.0) * t;
+            let mut r = 64.0 + (26.0 - 64.0) * t;
+            let mut g = 30.0 + (15.0 - 30.0) * t;
+            let mut b = 18.0 + (12.0 - 18.0) * t;
 
-            // Subtle 2px bright cobalt border around badge
+            // Subtle 2px ForgeDark orange (#e86a33) border around badge
             if dist > -2.4 {
-                r = 68.0;
-                g = 138.0;
-                b = 255.0;
+                r = 232.0;
+                g = 106.0;
+                b = 51.0;
             }
 
             // Isometric layered cube prism centered at (0, 0)
@@ -71,33 +71,33 @@ fn build_app_icon() -> egui::IconData {
             if in_hex {
                 // Top diamond face: uy <= -0.02 + 0.5 * (0.866 - |ux|) -> uy + 0.5*|ux| <= 0.43
                 if uy < -0.5 * ux.abs() + 0.06 {
-                    // Bright sky-cobalt top face
-                    r = 122.0;
-                    g = 184.0;
-                    b = 255.0;
+                    // Bright warm apricot-orange top face
+                    r = 255.0;
+                    g = 166.0;
+                    b = 112.0;
                 } else if ux < 0.0 {
                     // Left shaded face with crisp horizontal 3D-print slice grooves
                     let stripe = ((uy - 0.5 * ux) * 7.0).rem_euclid(1.0);
                     if stripe > 0.78 {
-                        r = 98.0;
-                        g = 160.0;
-                        b = 248.0;
+                        r = 255.0;
+                        g = 196.0;
+                        b = 154.0;
                     } else {
-                        r = 56.0;
-                        g = 120.0;
-                        b = 232.0;
+                        r = 232.0;
+                        g = 106.0;
+                        b = 51.0;
                     }
                 } else {
                     // Right darker face with crisp horizontal 3D-print slice grooves
                     let stripe = ((uy + 0.5 * ux) * 7.0).rem_euclid(1.0);
                     if stripe > 0.78 {
-                        r = 68.0;
-                        g = 132.0;
-                        b = 224.0;
+                        r = 224.0;
+                        g = 122.0;
+                        b = 72.0;
                     } else {
-                        r = 34.0;
-                        g = 78.0;
-                        b = 168.0;
+                        r = 164.0;
+                        g = 62.0;
+                        b = 24.0;
                     }
                 }
             }
@@ -225,6 +225,7 @@ fn main() {
     let mut config = LaunchConfig::default();
     let mut headless_input: Option<PathBuf> = None;
     let mut headless_output: Option<PathBuf> = None;
+    let mut window_size: [f32; 2] = [1360.0, 840.0];
 
     let mut i = 0;
     while i < args.len() {
@@ -289,6 +290,21 @@ fn main() {
                 config.start_on_home = false;
                 i += 1;
             }
+            "--filament-settings" => {
+                config.open_filament_settings = true;
+                config.start_on_home = false;
+                i += 1;
+            }
+            "--size" => {
+                if let Some(sz) = args.get(i + 1) {
+                    if let Some((w, h)) = sz.split_once('x').or_else(|| sz.split_once('X')) {
+                        if let (Ok(wf), Ok(hf)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                            window_size = [wf.clamp(960.0, 3840.0), hf.clamp(620.0, 2160.0)];
+                        }
+                    }
+                }
+                i += 2;
+            }
             "--theme" => {
                 if let Some(t) = args.get(i + 1) {
                     config.initial_theme = match t.to_ascii_lowercase().as_str() {
@@ -328,7 +344,7 @@ fn main() {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1360.0, 840.0])
+        .with_inner_size(window_size)
         .with_min_inner_size([960.0, 620.0])
         .with_title("FerriSlicer — 3D Slicer")
         .with_app_id(APP_ID)

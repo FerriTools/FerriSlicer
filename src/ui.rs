@@ -152,6 +152,55 @@ impl PrinterSettingsTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilamentSettingsTab {
+    Filament,
+    Cooling,
+    Overrides,
+    Multimaterial,
+    Gcode,
+}
+
+impl FilamentSettingsTab {
+    const ALL: [Self; 5] = [
+        Self::Filament,
+        Self::Cooling,
+        Self::Overrides,
+        Self::Multimaterial,
+        Self::Gcode,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Filament => "Filament",
+            Self::Cooling => "Cooling",
+            Self::Overrides => "Setting Overrides",
+            Self::Multimaterial => "Multimaterial",
+            Self::Gcode => "Filament G-code",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Filament => "Temps, flow, PA & shrinkage",
+            Self::Cooling => "Part, overhang, aux & exhaust fans",
+            Self::Overrides => "Per-material retract & Z-hop",
+            Self::Multimaterial => "Purge, ramming & tip cooling",
+            Self::Gcode => "Custom start & end scripts",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Filament => Icon::Thermometer,
+            Self::Cooling => Icon::SunMoon,
+            Self::Overrides => Icon::Settings,
+            Self::Multimaterial => Icon::Layers,
+            Self::Gcode => Icon::Play,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CalibrationKind {
     TempTower,
     FlowPass1,
@@ -465,6 +514,7 @@ pub struct LaunchConfig {
     pub start_on_home: bool,
     pub initial_sample: Option<String>,
     pub open_printer_settings: bool,
+    pub open_filament_settings: bool,
 }
 
 impl Default for LaunchConfig {
@@ -477,6 +527,7 @@ impl Default for LaunchConfig {
             start_on_home: true,
             initial_sample: None,
             open_printer_settings: false,
+            open_filament_settings: false,
         }
     }
 }
@@ -548,6 +599,11 @@ pub struct FerriSlicerApp {
     printer_settings_open: bool,
     printer_settings_tab: PrinterSettingsTab,
     printer_gcode_hook: usize,
+    printer_copy_name: Option<String>,
+    filament_settings_open: bool,
+    filament_settings_tab: FilamentSettingsTab,
+    filament_gcode_hook: usize,
+    filament_copy_name: Option<String>,
     db_search: String,
     db_filter: String,
     printer_combo_search: String,
@@ -569,12 +625,14 @@ pub struct FerriSlicerApp {
 
 impl FerriSlicerApp {
     pub fn new(config: LaunchConfig) -> Self {
-        let printers = PrinterProfile::presets();
-        let filaments = FilamentProfile::presets();
+        let mut printers = PrinterProfile::presets();
+        let mut filaments = FilamentProfile::presets();
         let processes = ProcessProfile::presets();
         let prefs = if config.screenshot_path.is_some() {
             AppPrefs::default()
         } else {
+            PrinterProfile::load_overrides_into(&mut printers);
+            FilamentProfile::load_overrides_into(&mut filaments);
             load_app_prefs()
         };
         let active_printer = prefs
@@ -612,7 +670,11 @@ impl FerriSlicerApp {
         // Start with a clean EMPTY build plate (no auto-loaded example model!)
         let mut plate1 = PlateDocument::new_empty("Plate 1".to_string());
         let mut show_start_screen = config.start_on_home;
-        let mut recent_files = load_recent_files();
+        let mut recent_files = if config.screenshot_path.is_some() {
+            Vec::new()
+        } else {
+            load_recent_files()
+        };
         let mut status_message = "Ready — open a model or pick a starter calibration sample".to_string();
 
         // If user passed an initial mesh on CLI, load it onto Plate 1 and skip Start screen.
@@ -725,6 +787,11 @@ impl FerriSlicerApp {
             printer_settings_open: config.open_printer_settings,
             printer_settings_tab: PrinterSettingsTab::BasicInfo,
             printer_gcode_hook: 0,
+            printer_copy_name: None,
+            filament_settings_open: config.open_filament_settings,
+            filament_settings_tab: FilamentSettingsTab::Filament,
+            filament_gcode_hook: 0,
+            filament_copy_name: None,
             db_search: String::new(),
             db_filter: "All".to_string(),
             printer_combo_search: String::new(),
@@ -907,6 +974,20 @@ impl FerriSlicerApp {
             favorite_printers: self.favorite_printers.clone(),
             favorite_filaments: self.favorite_filaments.clone(),
         });
+    }
+
+    fn persist_printer_overrides(&self) {
+        if self.screenshot_path.is_some() {
+            return;
+        }
+        PrinterProfile::save_overrides(&self.printers);
+    }
+
+    fn persist_filament_overrides(&self) {
+        if self.screenshot_path.is_some() {
+            return;
+        }
+        FilamentProfile::save_overrides(&self.filaments);
     }
 
     fn run_slice(&mut self, switch_to_preview: bool) {
@@ -1799,6 +1880,9 @@ impl eframe::App for FerriSlicerApp {
         if self.printer_settings_open {
             self.draw_printer_settings_modal(ctx, &tokens);
         }
+        if self.filament_settings_open {
+            self.draw_filament_settings_modal(ctx, &tokens);
+        }
         if self.about_open {
             self.draw_about_modal(ctx, &tokens);
         }
@@ -2246,11 +2330,13 @@ impl FerriSlicerApp {
                                 .color(tokens.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button(format!("DB ({printer_count})"))
-                                .on_hover_text("Browse full 3D printer database")
-                                .clicked()
-                            {
+                            if icon_only_button_active(
+                                ui,
+                                Icon::Database,
+                                &format!("Browse 3D printer database ({printer_count} printers)"),
+                                self.db_modal == Some(DbModalKind::Printers),
+                                tokens,
+                            ) {
                                 self.db_modal = Some(DbModalKind::Printers);
                                 self.db_search.clear();
                                 self.db_filter = "All".to_string();
@@ -2466,6 +2552,7 @@ impl FerriSlicerApp {
                         );
                     });
                     // Quick Nozzle Size selector pills
+                    let mut nozzle_changed = false;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Nozzle").size(11.5).color(tokens.text_muted));
                         for &noz in &PrinterProfile::NOZZLE_SIZES {
@@ -2490,9 +2577,13 @@ impl FerriSlicerApp {
                             if ui.add(btn).clicked() {
                                 p.nozzle_diameter = noz;
                                 dirty = true;
+                                nozzle_changed = true;
                             }
                         }
                     });
+                    if nozzle_changed {
+                        self.persist_printer_overrides();
+                    }
                 });
 
                 ui.add_space(5.0);
@@ -2523,14 +2614,25 @@ impl FerriSlicerApp {
                                 .color(tokens.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button(format!("DB ({fil_count})"))
-                                .on_hover_text("Browse full filament & material database")
-                                .clicked()
-                            {
+                            if icon_only_button_active(
+                                ui,
+                                Icon::Database,
+                                &format!("Browse filament & material database ({fil_count} materials)"),
+                                self.db_modal == Some(DbModalKind::Filaments),
+                                tokens,
+                            ) {
                                 self.db_modal = Some(DbModalKind::Filaments);
                                 self.db_search.clear();
                                 self.db_filter = "All".to_string();
+                            }
+                            if icon_only_button_active(
+                                ui,
+                                Icon::Settings,
+                                "Open Material / Filament Settings (cooling, overrides, G-code)",
+                                self.filament_settings_open,
+                                tokens,
+                            ) {
+                                self.filament_settings_open = !self.filament_settings_open;
                             }
                             if icon_only_button_active(
                                 ui,
@@ -2567,6 +2669,7 @@ impl FerriSlicerApp {
                         if let Some(def) = factory_default {
                             let label = def.display_name();
                             self.filaments[self.active_filament] = def;
+                            self.persist_filament_overrides();
                             dirty = true;
                             self.status_message = format!("Reset {label} to default values");
                         }
@@ -2750,6 +2853,7 @@ impl FerriSlicerApp {
                     );
                     let printer_enclosed = self.printers[self.active_printer].enclosed;
                     let printer_max_nozzle = self.printers[self.active_printer].max_nozzle_temp;
+                    let mut fil_inline_changed = false;
                     let f = &mut self.filaments[self.active_filament];
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Nozzle").size(11.5).color(tokens.text_muted));
@@ -2758,6 +2862,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                         ui.label(RichText::new("1st").size(11.5).color(tokens.text_muted));
                         if ui
@@ -2769,6 +2874,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
@@ -2778,6 +2884,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                         ui.label(RichText::new("PA").size(11.5).color(tokens.text_muted));
                         if ui
@@ -2790,6 +2897,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                         ui.label(RichText::new("Flow").size(11.5).color(tokens.text_muted));
                         if ui
@@ -2797,6 +2905,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                     });
                     ui.horizontal(|ui| {
@@ -2811,6 +2920,7 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                         ui.label(RichText::new("Shrink").size(11.5).color(tokens.text_muted));
                         if ui
@@ -2823,10 +2933,17 @@ impl FerriSlicerApp {
                             .changed()
                         {
                             dirty = true;
+                            fil_inline_changed = true;
                         }
                     });
+                    let warn_nozzle = f.nozzle_temp > printer_max_nozzle;
+                    let warn_enclosure = f.needs_enclosure && !printer_enclosed;
+                    let warn_abrasive = f.abrasive;
+                    if fil_inline_changed {
+                        self.persist_filament_overrides();
+                    }
                     // Hardware/material safety compatibility hints
-                    if f.nozzle_temp > printer_max_nozzle {
+                    if warn_nozzle {
                         ui.label(
                             RichText::new(format!(
                                 "⚠ Exceeds printer max nozzle ({printer_max_nozzle:.0}°C)"
@@ -2834,13 +2951,13 @@ impl FerriSlicerApp {
                             .size(11.3)
                             .color(tokens.danger),
                         );
-                    } else if f.needs_enclosure && !printer_enclosed {
+                    } else if warn_enclosure {
                         ui.label(
                             RichText::new("⚠ Enclosure recommended for this material")
                                 .size(11.3)
                                 .color(tokens.warning),
                         );
-                    } else if f.abrasive {
+                    } else if warn_abrasive {
                         ui.label(
                             RichText::new("ℹ Abrasive composite — hardened nozzle advised")
                                 .size(11.3)
@@ -4892,20 +5009,26 @@ impl FerriSlicerApp {
         let mut modified = false;
         let mut reset_printer = false;
         let mut reset_gcode = false;
+        let mut delete_copy = false;
+        let mut create_copy_name: Option<String> = None;
 
         let screen = ctx.screen_rect();
         let win_w = (screen.width() - 48.0).clamp(680.0, 940.0);
         let win_h = (screen.height() - 48.0).clamp(520.0, 660.0);
         let sidebar_w = 208.0_f32;
-        let header_h = 64.0_f32;
+        let copy_bar_h = if self.printer_copy_name.is_some() { 42.0_f32 } else { 0.0_f32 };
+        let header_h = 64.0_f32 + copy_bar_h;
         let footer_h = 46.0_f32;
-        let body_h = (win_h - header_h - footer_h - 4.0).max(340.0);
+        let body_h = (win_h - header_h - footer_h - 4.0).max(300.0);
 
         // Snapshot header badges before mutably borrowing self.printers[active_printer]
-        let (printer_title, spec_vol, spec_kin, spec_flv, spec_noz, spec_temps, spec_thumb) = {
+        let (printer_title, p_vendor, p_name, is_custom_copy, spec_vol, spec_kin, spec_flv, spec_noz, spec_temps, spec_thumb) = {
             let p = &self.printers[self.active_printer];
             (
                 p.display_name(),
+                p.vendor.clone(),
+                p.name.clone(),
+                PrinterProfile::default_for(&p.vendor, &p.name).is_none(),
                 format!(
                     "{:.0}×{:.0}×{:.0} mm",
                     p.build_volume.x, p.build_volume.y, p.build_volume.z
@@ -5075,6 +5198,9 @@ impl FerriSlicerApp {
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    if is_custom_copy {
+                                        spec_badge(ui, "Custom Copy");
+                                    }
                                     spec_badge(ui, &spec_vol);
                                     spec_badge(ui, &spec_kin);
                                     spec_badge(ui, &spec_flv);
@@ -5086,24 +5212,124 @@ impl FerriSlicerApp {
                                     close_now = true;
                                 }
                                 ui.add_space(6.0);
-                                let reset_btn = egui::Button::new(
-                                    RichText::new("Reset Factory Defaults")
+                                if is_custom_copy {
+                                    let del_btn = egui::Button::new(
+                                        RichText::new("Delete Copy")
+                                            .size(12.0)
+                                            .color(tokens.danger),
+                                    )
+                                    .fill(tokens.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, tokens.danger))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add_sized(vec2(104.0, 28.0), del_btn)
+                                        .on_hover_text("Delete this custom printer copy")
+                                        .clicked()
+                                    {
+                                        delete_copy = true;
+                                    }
+                                } else {
+                                    let reset_btn = egui::Button::new(
+                                        RichText::new("Reset Defaults")
+                                            .size(12.0)
+                                            .color(tokens.text_secondary),
+                                    )
+                                    .fill(tokens.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add_sized(vec2(114.0, 28.0), reset_btn)
+                                        .on_hover_text("Restore all factory defaults for this printer")
+                                        .clicked()
+                                    {
+                                        reset_printer = true;
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                let copy_btn = egui::Button::new(
+                                    RichText::new("Save Copy")
                                         .size(12.0)
-                                        .color(tokens.text_secondary),
+                                        .color(tokens.text_primary),
                                 )
                                 .fill(tokens.bg_card)
                                 .stroke(Stroke::new(1.0_f32, tokens.border_strong))
                                 .corner_radius(CornerRadius::same(6));
                                 if ui
-                                    .add_sized(vec2(152.0, 28.0), reset_btn)
-                                    .on_hover_text("Restore all factory defaults for this printer")
+                                    .add_sized(vec2(88.0, 28.0), copy_btn)
+                                    .on_hover_text("Duplicate this printer into a new custom profile (keeps original with all its edits)")
                                     .clicked()
                                 {
-                                    reset_printer = true;
+                                    let mut n = 1usize;
+                                    let suggested = loop {
+                                        let cand = if n == 1 {
+                                            format!("{p_name} (Copy)")
+                                        } else {
+                                            format!("{p_name} (Copy {n})")
+                                        };
+                                        if !self.printers.iter().any(|pr| pr.vendor == p_vendor && pr.name == cand) {
+                                            break cand;
+                                        }
+                                        n += 1;
+                                    };
+                                    self.printer_copy_name = Some(suggested);
                                 }
                             });
                         });
                     });
+
+                // Inline Save-Copy prompt bar
+                if self.printer_copy_name.is_some() {
+                    let mut cancel_copy = false;
+                    let mut confirm_copy = false;
+                    Frame::new()
+                        .fill(tokens.bg_card)
+                        .inner_margin(Margin::symmetric(18, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(win_w - 36.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("New copy under '{p_vendor}':"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(tokens.accent),
+                                );
+                                if let Some(ref mut name_buf) = self.printer_copy_name {
+                                    let edit = ui.add_sized(
+                                        vec2(280.0, 24.0),
+                                        egui::TextEdit::singleline(name_buf)
+                                            .hint_text("Profile name..."),
+                                    );
+                                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        confirm_copy = true;
+                                    }
+                                }
+                                let ok_btn = egui::Button::new(
+                                    RichText::new("Create Copy")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(CornerRadius::same(5));
+                                if ui.add_sized(vec2(96.0, 26.0), ok_btn).clicked() {
+                                    confirm_copy = true;
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    cancel_copy = true;
+                                }
+                            });
+                        });
+                    if confirm_copy {
+                        if let Some(name) = self.printer_copy_name.take() {
+                            let trimmed = name.trim().to_string();
+                            if !trimmed.is_empty() {
+                                create_copy_name = Some(trimmed);
+                            }
+                        }
+                    } else if cancel_copy {
+                        self.printer_copy_name = None;
+                    }
+                }
 
                 // Subtle header divider
                 let h_div = ui.allocate_exact_size(vec2(win_w, 1.0), egui::Sense::hover()).0;
@@ -5945,7 +6171,7 @@ impl FerriSlicerApp {
                         ui.set_width(win_w - 36.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Changes apply immediately to the active printer profile.")
+                                RichText::new("Changes are saved automatically to ~/.config/ferrislicer/printers_overrides.ini")
                                     .size(11.5)
                                     .color(tokens.text_muted),
                             );
@@ -5988,11 +6214,945 @@ impl FerriSlicerApp {
                 self.status_message = format!("Reset printer '{lbl}' to factory defaults");
             }
         }
+        if let Some(new_name) = create_copy_name {
+            let mut copy = self.printers[self.active_printer].clone();
+            copy.name = new_name.clone();
+            let v = copy.vendor.clone();
+            if !self.printers.iter().any(|pr| pr.vendor == v && pr.name == new_name) {
+                let lbl = copy.display_name();
+                self.printers.push(copy);
+                self.printers.sort_by(|a, b| {
+                    a.display_name()
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name().to_ascii_lowercase())
+                });
+                if let Some(idx) = self
+                    .printers
+                    .iter()
+                    .position(|pr| pr.vendor == v && pr.name == new_name)
+                {
+                    self.active_printer = idx;
+                }
+                self.persist_printer_overrides();
+                self.persist_prefs();
+                self.status_message = format!("Created printer copy '{lbl}' (original kept intact)");
+            } else {
+                self.status_message = format!("A printer named '{v} {new_name}' already exists");
+            }
+        }
+        if delete_copy && self.printers.len() > 1 {
+            let removed = self.printers.remove(self.active_printer);
+            self.active_printer = self.active_printer.min(self.printers.len() - 1);
+            self.persist_printer_overrides();
+            self.persist_prefs();
+            self.current_plate_mut().slice_result = None;
+            self.status_message = format!("Deleted custom printer '{}'", removed.display_name());
+        }
         if modified {
+            self.persist_printer_overrides();
             self.current_plate_mut().slice_result = None;
         }
         if close_now || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.printer_copy_name = None;
             self.printer_settings_open = false;
+        }
+    }
+
+    /// Spacious, modern 2-pane Material / Filament Settings dialog (Filament, Cooling, Overrides, Multimaterial, G-code).
+    fn draw_filament_settings_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let mut close_now = false;
+        let mut modified = false;
+        let mut reset_filament = false;
+        let mut reset_gcode = false;
+        let mut delete_copy = false;
+        let mut create_copy_name: Option<String> = None;
+
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 48.0).clamp(680.0, 940.0);
+        let win_h = (screen.height() - 48.0).clamp(520.0, 660.0);
+        let sidebar_w = 208.0_f32;
+        let copy_bar_h = if self.filament_copy_name.is_some() { 42.0_f32 } else { 0.0_f32 };
+        let header_h = 64.0_f32 + copy_bar_h;
+        let footer_h = 46.0_f32;
+        let body_h = (win_h - header_h - footer_h - 4.0).max(300.0);
+
+        let (fil_title, f_vendor, f_name, is_custom_copy, fil_swatch, spec_mat, spec_noz, spec_bed, spec_vol, spec_fan, spec_pa) = {
+            let f = &self.filaments[self.active_filament];
+            (
+                f.display_name(),
+                f.vendor.clone(),
+                f.name.clone(),
+                FilamentProfile::default_for(&f.vendor, &f.name).is_none(),
+                Color32::from_rgb(f.color[0], f.color[1], f.color[2]),
+                f.material.clone(),
+                format!("{:.0}°C Nozzle", f.nozzle_temp),
+                format!("{:.0}°C Bed", f.bed_temp),
+                format!("{:.1} mm³/s", f.max_volumetric_speed),
+                format!("{:.0}% / {:.0}%", f.min_fan_speed_pct, f.fan_percent),
+                if f.pressure_advance_enabled {
+                    format!("{:.3}", f.pressure_advance)
+                } else {
+                    "Off".to_string()
+                },
+            )
+        };
+
+        let fs_card = |ui: &mut Ui,
+                       title: &str,
+                       subtitle: &str,
+                       add_body: &mut dyn FnMut(&mut Ui)| {
+            Frame::new()
+                .fill(tokens.bg_card)
+                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.0)
+                                .strong()
+                                .color(tokens.accent),
+                        );
+                        if !subtitle.is_empty() {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        add_body(ui);
+                    });
+                });
+            ui.add_space(12.0);
+        };
+
+        let fs_drag = |ui: &mut Ui,
+                       label: &str,
+                       hint: &str,
+                       val: &mut f32,
+                       speed: f64,
+                       range: std::ops::RangeInclusive<f32>,
+                       suffix: &str|
+         -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let lbl = ui.label(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                );
+                if !hint.is_empty() {
+                    lbl.on_hover_text(hint);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let resp = ui.add_sized(
+                        vec2(108.0, 24.0),
+                        egui::DragValue::new(val)
+                            .speed(speed)
+                            .range(range)
+                            .suffix(suffix),
+                    );
+                    if !hint.is_empty() {
+                        resp.clone().on_hover_text(hint);
+                    }
+                    ch = resp.changed();
+                });
+            });
+            ui.add_space(4.0);
+            ch
+        };
+
+        let fs_usize = |ui: &mut Ui,
+                        label: &str,
+                        hint: &str,
+                        val: &mut usize,
+                        range: std::ops::RangeInclusive<usize>,
+                        suffix: &str|
+         -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let lbl = ui.label(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                );
+                if !hint.is_empty() {
+                    lbl.on_hover_text(hint);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let resp = ui.add_sized(
+                        vec2(108.0, 24.0),
+                        egui::DragValue::new(val).range(range).suffix(suffix),
+                    );
+                    if !hint.is_empty() {
+                        resp.clone().on_hover_text(hint);
+                    }
+                    ch = resp.changed();
+                });
+            });
+            ui.add_space(4.0);
+            ch
+        };
+
+        let fs_toggle = |ui: &mut Ui, val: &mut bool, label: &str, hint: &str| -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                let resp = ui.checkbox(
+                    val,
+                    RichText::new(label).size(12.5).color(tokens.text_primary),
+                );
+                ch = resp.changed();
+                if !hint.is_empty() {
+                    resp.on_hover_text(hint);
+                }
+            });
+            ui.add_space(4.0);
+            ch
+        };
+
+        let spec_badge = |ui: &mut Ui, text: &str| {
+            Frame::new()
+                .fill(tokens.bg_card)
+                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .size(11.0)
+                            .monospace()
+                            .color(tokens.text_secondary),
+                    );
+                });
+        };
+
+        egui::Window::new("Material Settings")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(win_w, win_h))
+            .max_size(vec2(win_w, win_h))
+            .frame(
+                Frame::new()
+                    .fill(tokens.bg_panel)
+                    .stroke(Stroke::new(1.2_f32, tokens.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(win_w);
+                ui.set_max_width(win_w);
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+                // ── Top Header Bar ──────────────────────────────────────────
+                Frame::new()
+                    .fill(tokens.bg_header)
+                    .corner_radius(CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(win_w - 36.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) = ui.allocate_exact_size(vec2(13.0, 13.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 6.0, fil_swatch);
+                                    ui.painter().circle_stroke(dot_r.center(), 6.0, Stroke::new(1.0_f32, tokens.border_strong));
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&fil_title)
+                                            .size(15.5)
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if is_custom_copy {
+                                        spec_badge(ui, "Custom Copy");
+                                    }
+                                    spec_badge(ui, &spec_mat);
+                                    spec_badge(ui, &spec_noz);
+                                    spec_badge(ui, &spec_bed);
+                                    spec_badge(ui, &spec_vol);
+                                });
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
+                                    close_now = true;
+                                }
+                                ui.add_space(6.0);
+                                if is_custom_copy {
+                                    let del_btn = egui::Button::new(
+                                        RichText::new("Delete Copy")
+                                            .size(12.0)
+                                            .color(tokens.danger),
+                                    )
+                                    .fill(tokens.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, tokens.danger))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add_sized(vec2(104.0, 28.0), del_btn)
+                                        .on_hover_text("Delete this custom material copy")
+                                        .clicked()
+                                    {
+                                        delete_copy = true;
+                                    }
+                                } else {
+                                    let reset_btn = egui::Button::new(
+                                        RichText::new("Reset Defaults")
+                                            .size(12.0)
+                                            .color(tokens.text_secondary),
+                                    )
+                                    .fill(tokens.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui
+                                        .add_sized(vec2(114.0, 28.0), reset_btn)
+                                        .on_hover_text("Restore all factory defaults for this material")
+                                        .clicked()
+                                    {
+                                        reset_filament = true;
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                let copy_btn = egui::Button::new(
+                                    RichText::new("Save Copy")
+                                        .size(12.0)
+                                        .color(tokens.text_primary),
+                                )
+                                .fill(tokens.bg_card)
+                                .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add_sized(vec2(88.0, 28.0), copy_btn)
+                                    .on_hover_text("Duplicate this material into a new custom profile (keeps original with all its edits)")
+                                    .clicked()
+                                {
+                                    let mut n = 1usize;
+                                    let suggested = loop {
+                                        let cand = if n == 1 {
+                                            format!("{f_name} (Copy)")
+                                        } else {
+                                            format!("{f_name} (Copy {n})")
+                                        };
+                                        if !self.filaments.iter().any(|fl| fl.vendor == f_vendor && fl.name == cand) {
+                                            break cand;
+                                        }
+                                        n += 1;
+                                    };
+                                    self.filament_copy_name = Some(suggested);
+                                }
+                            });
+                        });
+                    });
+
+                // Inline Save-Copy prompt bar
+                if self.filament_copy_name.is_some() {
+                    let mut cancel_copy = false;
+                    let mut confirm_copy = false;
+                    Frame::new()
+                        .fill(tokens.bg_card)
+                        .inner_margin(Margin::symmetric(18, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(win_w - 36.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("New copy under '{f_vendor}':"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(tokens.accent),
+                                );
+                                if let Some(ref mut name_buf) = self.filament_copy_name {
+                                    let edit = ui.add_sized(
+                                        vec2(280.0, 24.0),
+                                        egui::TextEdit::singleline(name_buf)
+                                            .hint_text("Material name..."),
+                                    );
+                                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        confirm_copy = true;
+                                    }
+                                }
+                                let ok_btn = egui::Button::new(
+                                    RichText::new("Create Copy")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(CornerRadius::same(5));
+                                if ui.add_sized(vec2(96.0, 26.0), ok_btn).clicked() {
+                                    confirm_copy = true;
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    cancel_copy = true;
+                                }
+                            });
+                        });
+                    if confirm_copy {
+                        if let Some(name) = self.filament_copy_name.take() {
+                            let trimmed = name.trim().to_string();
+                            if !trimmed.is_empty() {
+                                create_copy_name = Some(trimmed);
+                            }
+                        }
+                    } else if cancel_copy {
+                        self.filament_copy_name = None;
+                    }
+                }
+
+                let h_div = ui.allocate_exact_size(vec2(win_w, 1.0), egui::Sense::hover()).0;
+                ui.painter().rect_filled(h_div, 0.0, tokens.border_subtle);
+
+                // ── Main 2-Pane Body ────────────────────────────────────────
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    // Left Navigation Rail
+                    ui.vertical(|ui| {
+                        ui.set_width(sidebar_w);
+                        ui.set_max_width(sidebar_w);
+                        Frame::new()
+                            .fill(tokens.bg_app)
+                            .inner_margin(Margin::symmetric(10, 12))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(sidebar_w - 20.0);
+                                    ui.set_min_height(body_h - 24.0);
+
+                                    ui.label(
+                                        RichText::new("SECTIONS")
+                                            .size(10.5)
+                                            .strong()
+                                            .monospace()
+                                            .color(tokens.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    for tab in FilamentSettingsTab::ALL {
+                                        let sel = self.filament_settings_tab == tab;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(sidebar_w - 20.0, 48.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let bg = if sel {
+                                            tokens.accent_soft
+                                        } else if resp.hovered() {
+                                            tokens.bg_hover
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+                                        if sel {
+                                            let bar = egui::Rect::from_min_size(
+                                                egui::pos2(rect.left(), rect.top() + 8.0),
+                                                vec2(3.0, rect.height() - 16.0),
+                                            );
+                                            ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                                        }
+
+                                        let icon_rect = egui::Rect::from_center_size(
+                                            egui::pos2(rect.left() + 20.0, rect.center().y),
+                                            vec2(15.0, 15.0),
+                                        );
+                                        draw_icon(
+                                            ui.painter(),
+                                            icon_rect,
+                                            tab.icon(),
+                                            if sel { tokens.accent } else { tokens.text_muted },
+                                        );
+
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 36.0, rect.top() + 14.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            tab.label(),
+                                            FontId::proportional(13.0),
+                                            if sel { tokens.text_primary } else { tokens.text_secondary },
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 36.0, rect.top() + 32.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            tab.subtitle(),
+                                            FontId::proportional(10.5),
+                                            tokens.text_muted,
+                                        );
+
+                                        if resp.clicked() {
+                                            self.filament_settings_tab = tab;
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+
+                                    let rem = ui.available_height() - 108.0;
+                                    if rem > 8.0 {
+                                        ui.add_space(rem);
+                                    }
+                                    Frame::new()
+                                        .fill(tokens.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(sidebar_w - 40.0);
+                                                ui.label(
+                                                    RichText::new("ACTIVE SUMMARY")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .monospace()
+                                                        .color(tokens.text_muted),
+                                                );
+                                                ui.add_space(4.0);
+                                                kv_row(ui, "Fan", &spec_fan, tokens);
+                                                kv_row(ui, "PA (K)", &spec_pa, tokens);
+                                                kv_row(ui, "Flow", &spec_vol, tokens);
+                                            });
+                                        });
+                                });
+                            });
+                    });
+
+                    let v_div = ui
+                        .allocate_exact_size(vec2(1.0, body_h), egui::Sense::hover())
+                        .0;
+                    ui.painter().rect_filled(v_div, 0.0, tokens.border_subtle);
+
+                    // Right Scrollable Content Canvas
+                    let content_w = (win_w - sidebar_w - 1.0).max(460.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.set_max_width(content_w);
+                        Frame::new()
+                            .fill(tokens.bg_panel)
+                            .inner_margin(Margin::symmetric(20, 14))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(content_w - 40.0);
+                                    ui.set_min_height(body_h - 28.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(self.filament_settings_tab.label())
+                                                .size(16.0)
+                                                .strong()
+                                                .color(tokens.text_primary),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new(self.filament_settings_tab.subtitle())
+                                                .size(12.0)
+                                                .color(tokens.text_muted),
+                                        );
+                                    });
+                                    ui.add_space(10.0);
+
+                                    let f = &mut self.filaments[self.active_filament];
+
+                                    ScrollArea::vertical()
+                                        .id_salt("filament_settings_scroll")
+                                        .max_height((body_h - 62.0).max(260.0))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.set_width(content_w - 50.0);
+                                            match self.filament_settings_tab {
+                                                FilamentSettingsTab::Filament => {
+                                                    // Card 1: Physical Properties & Cost
+                                                    fs_card(
+                                                        ui,
+                                                        "PHYSICAL PROPERTIES & COST",
+                                                        "Spool geometry, polymer density, glass-transition temperature (Tg) and nozzle requirements.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Filament Diameter", "Nominal filament diameter (standard 1.75 mm).", &mut f.diameter_mm, 0.01, 1.50..=3.00, " mm");
+                                                                modified |= fs_drag(&mut cols[0], "Spool Cost", "Price per kilogram used for print cost estimates.", &mut f.cost_per_kg, 0.5, 0.0..=500.0, " $/kg");
+                                                                modified |= fs_toggle(&mut cols[0], &mut f.needs_enclosure, "Requires enclosed chamber", "Warn if sliced on an open-frame printer.");
+
+                                                                modified |= fs_drag(&mut cols[1], "Density", "Polymer density used to compute filament weight in grams.", &mut f.density_g_cm3, 0.01, 0.50..=3.00, " g/cm³");
+                                                                modified |= fs_drag(&mut cols[1], "Softening Temp (Tg)", "Glass transition temperature for heat-creep awareness.", &mut f.softening_temp, 1.0, 30.0..=250.0, " °C");
+                                                                modified |= fs_toggle(&mut cols[1], &mut f.abrasive, "Abrasive (CF / GF / Glow)", "Warn when paired with a non-hardened Brass nozzle.");
+                                                            });
+                                                        },
+                                                    );
+
+                                                    // Card 2: Print Temperatures
+                                                    fs_card(
+                                                        ui,
+                                                        "PRINT TEMPERATURES",
+                                                        "Nozzle, bed, active chamber and standby temperatures for this spool.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Nozzle Temp", "Printing temperature for layers above layer 0.", &mut f.nozzle_temp, 1.0, 160.0..=400.0, " °C");
+                                                                modified |= fs_drag(&mut cols[0], "Bed Temp", "Heated bed temperature for layers above layer 0.", &mut f.bed_temp, 1.0, 0.0..=150.0, " °C");
+                                                                modified |= fs_drag(&mut cols[0], "Recommended Min", "Lower bound of safe nozzle temperature range.", &mut f.recommended_nozzle_min, 1.0, 150.0..=380.0, " °C");
+                                                                modified |= fs_drag(&mut cols[0], "Chamber Temp", "Target active chamber temperature (M141 when printer supports it).", &mut f.chamber_temp, 1.0, 0.0..=90.0, " °C");
+
+                                                                modified |= fs_drag(&mut cols[1], "First Layer Nozzle", "Hotend temperature for layer 0 bed adhesion.", &mut f.first_layer_nozzle_temp, 1.0, 160.0..=400.0, " °C");
+                                                                modified |= fs_drag(&mut cols[1], "First Layer Bed", "Heated bed temperature for layer 0.", &mut f.first_layer_bed_temp, 1.0, 0.0..=150.0, " °C");
+                                                                modified |= fs_drag(&mut cols[1], "Recommended Max", "Upper bound of safe nozzle temperature range.", &mut f.recommended_nozzle_max, 1.0, 180.0..=420.0, " °C");
+                                                                modified |= fs_drag(&mut cols[1], "Idle / Standby Temp", "Standby nozzle temp when parked (0 = disabled).", &mut f.idle_temp, 1.0, 0.0..=300.0, " °C");
+                                                            });
+                                                        },
+                                                    );
+
+                                                    // Card 3: Flow, Pressure Advance & Shrinkage
+                                                    fs_card(
+                                                        ui,
+                                                        "FLOW, PRESSURE ADVANCE & SHRINKAGE",
+                                                        "Extrusion multiplier, meltzone volumetric ceiling, PA factor and dimensional compensation.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Flow Ratio", "Extrusion multiplier (e.g. 0.98 for PLA, 0.95 for PETG).", &mut f.flow_ratio, 0.005, 0.50..=1.50, "");
+                                                                modified |= fs_drag(&mut cols[0], "Pressure Advance", "Linear/Pressure Advance K factor (M900 / SET_PRESSURE_ADVANCE).", &mut f.pressure_advance, 0.002, 0.0..=0.50, "");
+                                                                modified |= fs_toggle(&mut cols[0], &mut f.pressure_advance_enabled, "Enable Pressure Advance", "Emit firmware Pressure Advance command in G-code header.");
+
+                                                                modified |= fs_drag(&mut cols[1], "Max Volumetric Speed", "Hotend melt-rate ceiling in mm³/s (caps print speed automatically).", &mut f.max_volumetric_speed, 0.5, 1.0..=60.0, " mm³/s");
+                                                                modified |= fs_drag(&mut cols[1], "Shrinkage XY", "Horizontal thermal contraction percentage (99.4% for ABS).", &mut f.shrinkage_xy_pct, 0.05, 95.0..=105.0, "%");
+                                                                modified |= fs_drag(&mut cols[1], "Shrinkage Z", "Vertical thermal contraction percentage.", &mut f.shrinkage_z_pct, 0.05, 95.0..=105.0, "%");
+                                                            });
+                                                        },
+                                                    );
+                                                }
+
+                                                FilamentSettingsTab::Cooling => {
+                                                    // Card 1: Part Cooling Fan
+                                                    fs_card(
+                                                        ui,
+                                                        "PART COOLING FAN",
+                                                        "Primary part cooling ramp, minimum/maximum speeds and overhang boost.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Max Fan Speed", "Target full part-cooling fan percentage.", &mut f.fan_percent, 1.0, 0.0..=100.0, "%");
+                                                                modified |= fs_drag(&mut cols[0], "Overhang / Bridge Fan", "Fan speed boost on bridges and steep overhangs.", &mut f.overhang_fan_speed_pct, 1.0, 0.0..=100.0, "%");
+                                                                modified |= fs_usize(&mut cols[0], "No Cooling First Layers", "Keep part cooling fan off for the first N layers.", &mut f.no_cooling_first_layers, 0..=15, " layers");
+
+                                                                modified |= fs_drag(&mut cols[1], "Min Fan Speed", "Baseline cooling speed for slow/large layers.", &mut f.min_fan_speed_pct, 1.0, 0.0..=100.0, "%");
+                                                                modified |= fs_usize(&mut cols[1], "Full Fan at Layer", "Layer index where fan reaches full target speed.", &mut f.full_fan_speed_at_layer, 0..=20, "");
+                                                                modified |= fs_toggle(&mut cols[1], &mut f.keep_fan_always_on, "Keep fan always on", "Never turn part cooling fan completely off after initial layers.");
+                                                            });
+                                                        },
+                                                    );
+
+                                                    // Card 2: Layer Time & Slow Down
+                                                    fs_card(
+                                                        ui,
+                                                        "LAYER TIME & SLOW DOWN",
+                                                        "Automatically throttle print speed on small layers so plastic solidifies cleanly.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Min Layer Time", "Layers faster than this run at Max Fan Speed.", &mut f.fan_min_layer_time_s, 1.0, 1.0..=120.0, " s");
+                                                                modified |= fs_drag(&mut cols[0], "Min Print Speed", "Lowest speed allowed when slowing down for cooling.", &mut f.slow_down_min_speed, 1.0, 5.0..=100.0, " mm/s");
+
+                                                                modified |= fs_drag(&mut cols[1], "Max Layer Time", "Layers slower than this run at Min Fan Speed.", &mut f.fan_max_layer_time_s, 1.0, 5.0..=240.0, " s");
+                                                                modified |= fs_toggle(&mut cols[1], &mut f.slow_down_for_layer_cooling, "Slow down for layer cooling", "Reduce speed on short layers to meet Min Layer Time.");
+                                                            });
+                                                        },
+                                                    );
+
+                                                    // Card 3: Auxiliary & Exhaust Fans
+                                                    fs_card(
+                                                        ui,
+                                                        "AUXILIARY & CHAMBER EXHAUST FANS",
+                                                        "Secondary cooling fans emitted on printers that support M106 P2 / M106 P3.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Auxiliary Part Fan (P2)", "Side blower fan speed for high-speed PLA/PETG cooling.", &mut f.aux_part_fan_pct, 5.0, 0.0..=100.0, "%");
+                                                                modified |= fs_drag(&mut cols[1], "Exhaust / Filter Fan (P3)", "Chamber exhaust or BentoBox filtration fan speed.", &mut f.exhaust_fan_pct, 5.0, 0.0..=100.0, "%");
+                                                            });
+                                                        },
+                                                    );
+                                                }
+
+                                                FilamentSettingsTab::Overrides => {
+                                                    fs_card(
+                                                        ui,
+                                                        "PER-FILAMENT RETRACTION & Z-HOP OVERRIDES",
+                                                        "Override the active printer's retraction, Z-hop and wipe settings specifically for this material (enabled by default for flexible TPU).",
+                                                        &mut |ui| {
+                                                            modified |= fs_toggle(
+                                                                ui,
+                                                                &mut f.override_retraction,
+                                                                "Override printer retraction, Z-hop & wipe for this filament",
+                                                                "When checked, the values below replace the printer profile's extruder retraction settings.",
+                                                            );
+                                                            ui.add_space(6.0);
+                                                            if f.override_retraction {
+                                                                ui.columns(2, |cols| {
+                                                                    modified |= fs_drag(&mut cols[0], "Retraction Length", "Override retraction distance in mm.", &mut f.retraction_length_override, 0.1, 0.0..=10.0, " mm");
+                                                                    modified |= fs_drag(&mut cols[0], "Retraction Speed", "Override retraction speed in mm/s.", &mut f.retraction_speed_override, 1.0, 5.0..=120.0, " mm/s");
+                                                                    modified |= fs_drag(&mut cols[0], "Wipe Distance", "Override wipe-while-retracting distance.", &mut f.wipe_distance_override, 0.2, 0.0..=10.0, " mm");
+
+                                                                    modified |= fs_drag(&mut cols[1], "Z-Hop Height", "Override Z-hop lift during travel.", &mut f.z_hop_override, 0.05, 0.0..=3.0, " mm");
+                                                                    modified |= fs_drag(&mut cols[1], "Deretraction Speed", "Override prime/deretract speed in mm/s.", &mut f.deretraction_speed_override, 1.0, 5.0..=120.0, " mm/s");
+                                                                });
+                                                            } else {
+                                                                ui.label(
+                                                                    RichText::new("Using active printer defaults for retraction, Z-hop and wipe. Enable the toggle above to customize for flexible or oozing filaments.")
+                                                                        .size(12.0)
+                                                                        .color(tokens.text_muted),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                }
+
+                                                FilamentSettingsTab::Multimaterial => {
+                                                    fs_card(
+                                                        ui,
+                                                        "WIPE TOWER, RAMMING & TIP COOLING",
+                                                        "Filament-specific parameters for single-extruder changers (AMS, MMU, CFS, ACE) and wipe towers.",
+                                                        &mut |ui| {
+                                                            ui.columns(2, |cols| {
+                                                                modified |= fs_drag(&mut cols[0], "Minimal Purge Volume", "Minimum filament volume purged on the wipe tower when switching to this material.", &mut f.minimal_purge_on_wipe_tower, 1.0, 0.0..=200.0, " mm³");
+                                                                modified |= fs_drag(&mut cols[0], "Ramming Volume", "Volume extruded during tip-shaping ramming before unloading.", &mut f.ramming_volume_mm3, 1.0, 0.0..=50.0, " mm³");
+
+                                                                modified |= fs_usize(&mut cols[1], "Tip Cooling Moves", "Number of oscillatory cooling moves inside the heatbreak to form a clean filament tip.", &mut f.cooling_moves, 0..=10, " moves");
+                                                            });
+                                                        },
+                                                    );
+                                                }
+
+                                                FilamentSettingsTab::Gcode => {
+                                                    let hooks: [(&str, &str, bool); 2] = [
+                                                        (
+                                                            "Filament Start",
+                                                            "Injected immediately after Machine Start G-code and firmware limits.",
+                                                            !f.filament_start_gcode.trim().is_empty(),
+                                                        ),
+                                                        (
+                                                            "Filament End",
+                                                            "Injected immediately before Machine End G-code when finishing the print.",
+                                                            !f.filament_end_gcode.trim().is_empty(),
+                                                        ),
+                                                    ];
+                                                    let active_hook = self.filament_gcode_hook.min(1);
+
+                                                    ui.horizontal(|ui| {
+                                                        for (idx, (lbl, _desc, has_code)) in hooks.iter().enumerate() {
+                                                            let sel = active_hook == idx;
+                                                            let display = if *has_code {
+                                                                format!("● {lbl}")
+                                                            } else {
+                                                                (*lbl).to_string()
+                                                            };
+                                                            let btn = egui::Button::new(
+                                                                RichText::new(display).size(12.0).color(if sel {
+                                                                    tokens.accent_text
+                                                                } else {
+                                                                    tokens.text_secondary
+                                                                }),
+                                                            )
+                                                            .fill(if sel { tokens.accent } else { tokens.bg_card })
+                                                            .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                            .corner_radius(CornerRadius::same(6));
+                                                            if ui.add(btn).clicked() {
+                                                                self.filament_gcode_hook = idx;
+                                                            }
+                                                        }
+                                                    });
+                                                    ui.add_space(10.0);
+
+                                                    let active_idx = self.filament_gcode_hook.min(1);
+                                                    let (hook_name, hook_desc, _) = hooks[active_idx];
+                                                    let active_text = if active_idx == 0 {
+                                                        &mut f.filament_start_gcode
+                                                    } else {
+                                                        &mut f.filament_end_gcode
+                                                    };
+
+                                                    Frame::new()
+                                                        .fill(tokens.bg_card)
+                                                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::symmetric(14, 12))
+                                                        .show(ui, |ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!("{hook_name} G-code"))
+                                                                            .size(13.0)
+                                                                            .strong()
+                                                                            .color(tokens.accent),
+                                                                    );
+                                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                        if ui
+                                                                            .small_button("Reset Filament G-code")
+                                                                            .clicked()
+                                                                        {
+                                                                            reset_gcode = true;
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.label(RichText::new(hook_desc).size(11.5).color(tokens.text_muted));
+                                                                ui.add_space(8.0);
+                                                                let resp = ui.add(
+                                                                    egui::TextEdit::multiline(active_text)
+                                                                        .font(egui::TextStyle::Monospace)
+                                                                        .desired_rows(13)
+                                                                        .desired_width(f32::INFINITY)
+                                                                        .code_editor(),
+                                                                );
+                                                                modified |= resp.changed();
+                                                                ui.add_space(10.0);
+
+                                                                ui.label(
+                                                                    RichText::new("INSERT PLACEHOLDER (click to append)")
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .monospace()
+                                                                        .color(tokens.text_muted),
+                                                                );
+                                                                ui.add_space(4.0);
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    for ph in [
+                                                                        "[first_layer_temperature]",
+                                                                        "[first_layer_bed_temperature]",
+                                                                        "[nozzle_diameter]",
+                                                                        "[bed_size_x]",
+                                                                        "[bed_size_y]",
+                                                                    ] {
+                                                                        let chip = egui::Button::new(
+                                                                            RichText::new(ph)
+                                                                                .size(11.0)
+                                                                                .monospace()
+                                                                                .color(tokens.text_secondary),
+                                                                        )
+                                                                        .fill(tokens.bg_panel)
+                                                                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                                        .corner_radius(CornerRadius::same(5));
+                                                                        if ui.add(chip).clicked() {
+                                                                            if !active_text.is_empty()
+                                                                                && !active_text.ends_with('\n')
+                                                                                && !active_text.ends_with(' ')
+                                                                            {
+                                                                                active_text.push(' ');
+                                                                            }
+                                                                            active_text.push_str(ph);
+                                                                            modified = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                        });
+                                                }
+                                            }
+                                        });
+                                });
+                            });
+                    });
+                });
+
+                let f_div = ui.allocate_exact_size(vec2(win_w, 1.0), egui::Sense::hover()).0;
+                ui.painter().rect_filled(f_div, 0.0, tokens.border_subtle);
+
+                // ── Bottom Action Footer ────────────────────────────────────
+                Frame::new()
+                    .fill(tokens.bg_header)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 10,
+                    })
+                    .inner_margin(Margin::symmetric(18, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(win_w - 36.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Changes are saved automatically to ~/.config/ferrislicer/filaments_overrides.ini")
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let done_btn = egui::Button::new(
+                                    RichText::new("Done")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized(vec2(88.0, 28.0), done_btn).clicked() {
+                                    close_now = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if reset_gcode {
+            let f = &mut self.filaments[self.active_filament];
+            f.filament_start_gcode = "; Filament start G-code".to_string();
+            f.filament_end_gcode = "; Filament end G-code".to_string();
+            modified = true;
+            self.status_message = "Reset Filament G-code to defaults".to_string();
+        }
+        if reset_filament {
+            let (vendor, name) = {
+                let f = &self.filaments[self.active_filament];
+                (f.vendor.clone(), f.name.clone())
+            };
+            if let Some(def) = FilamentProfile::default_for(&vendor, &name) {
+                let lbl = def.display_name();
+                self.filaments[self.active_filament] = def;
+                modified = true;
+                self.status_message = format!("Reset material '{lbl}' to factory defaults");
+            }
+        }
+        if let Some(new_name) = create_copy_name {
+            let mut copy = self.filaments[self.active_filament].clone();
+            copy.name = new_name.clone();
+            let v = copy.vendor.clone();
+            if !self.filaments.iter().any(|fl| fl.vendor == v && fl.name == new_name) {
+                let lbl = copy.display_name();
+                self.filaments.push(copy);
+                self.filaments.sort_by(|a, b| {
+                    a.display_name()
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name().to_ascii_lowercase())
+                });
+                if let Some(idx) = self
+                    .filaments
+                    .iter()
+                    .position(|fl| fl.vendor == v && fl.name == new_name)
+                {
+                    self.active_filament = idx;
+                }
+                self.persist_filament_overrides();
+                self.persist_prefs();
+                self.status_message = format!("Created material copy '{lbl}' (original kept intact)");
+            } else {
+                self.status_message = format!("A material named '{v} {new_name}' already exists");
+            }
+        }
+        if delete_copy && self.filaments.len() > 1 {
+            let removed = self.filaments.remove(self.active_filament);
+            self.active_filament = self.active_filament.min(self.filaments.len() - 1);
+            self.persist_filament_overrides();
+            self.persist_prefs();
+            self.current_plate_mut().slice_result = None;
+            self.status_message = format!("Deleted custom material '{}'", removed.display_name());
+        }
+        if modified {
+            self.persist_filament_overrides();
+            self.current_plate_mut().slice_result = None;
+        }
+        if close_now || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.filament_copy_name = None;
+            self.filament_settings_open = false;
         }
     }
 
