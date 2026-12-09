@@ -139,9 +139,10 @@ impl Triangle {
     }
 
     pub fn is_overhang(&self, threshold_deg: f32) -> bool {
-        // Downward-facing normal beyond threshold from horizontal.
-        // Horizontal surface facing straight down has normal.z = -1.0 (angle = 90 deg from vertical).
-        // A 45-degree overhang has normal.z < -cos((90 - threshold_deg) in rad) = -sin(threshold_deg).
+        // OrcaSlicer convention: `threshold_deg` is measured from horizontal
+        // (0 deg = horizontal ceiling where normal.z == -1.0; 30 deg = 60 deg from vertical).
+        // A surface is an overhang when angle_from_horizontal < threshold_deg,
+        // i.e. -normal.z > cos(threshold_deg).
         if self.normal.z >= -0.05 {
             return false;
         }
@@ -149,8 +150,8 @@ impl Triangle {
         if z_min <= 0.15 {
             return false; // Resting on the build plate
         }
-        let sin_thresh = (90.0 - threshold_deg.clamp(5.0, 85.0)).to_radians().cos();
-        -self.normal.z > sin_thresh
+        let cos_thresh = threshold_deg.clamp(5.0, 85.0).to_radians().cos();
+        -self.normal.z > cos_thresh
     }
 }
 
@@ -733,9 +734,12 @@ fn load_stl(path: &Path) -> Result<Mesh, MeshError> {
     let mut file = File::open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
+    load_stl_bytes(&bytes)
+}
 
+fn load_stl_bytes(bytes: &[u8]) -> Result<Mesh, MeshError> {
     if bytes.len() < 84 {
-        return parse_ascii_stl(&bytes);
+        return parse_ascii_stl(bytes);
     }
 
     // Check binary STL header size consistency first (safer than trusting "solid" prefix,
@@ -743,16 +747,16 @@ fn load_stl(path: &Path) -> Result<Mesh, MeshError> {
     let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
     if let Some(expected_len) = 84usize.checked_add(count.saturating_mul(50)) {
         if count > 0 && bytes.len() >= expected_len && bytes.len() <= expected_len + 16 {
-            return parse_binary_stl(&bytes, count);
+            return parse_binary_stl(bytes, count);
         }
     }
 
     // Otherwise try ASCII, falling back to binary if ASCII finds nothing
-    if let Ok(mesh) = parse_ascii_stl(&bytes) {
+    if let Ok(mesh) = parse_ascii_stl(bytes) {
         return Ok(mesh);
     }
     if count > 0 && bytes.len() >= 84 + count.saturating_mul(50) {
-        return parse_binary_stl(&bytes, count);
+        return parse_binary_stl(bytes, count);
     }
     Err(MeshError::InvalidStl(
         "Unrecognized or corrupted STL file".to_string(),
@@ -1211,113 +1215,28 @@ pub fn make_volumetric_test(height: f32) -> Mesh {
     Mesh::from_triangles(tris).unwrap_or_else(|_| make_calibration_cube(20.0))
 }
 
-/// Classic 3D-printer Benchmark Tugboat (~60 × 31 × 48 mm):
-/// flared lofted hull with pointed bow, gunwale rim, stern cargo box,
-/// 4-pillar open wheelhouse with bridged doorway/windows, overhanging roof,
-/// and hollow cylindrical funnel stack.
+/// High-detail Benchmark Boat (`assets/samples/boat.stl.zip`, 225,706 triangles, ~60 × 31 × 48 mm),
+/// embedded as DEFLATE-compressed STL and cached in memory on first load.
 pub fn make_benchmark_boat() -> Mesh {
-    let mut tris = Vec::new();
-
-    // 1. Lofted flared boat hull (10 Z-levels × 20 perimeter stations)
-    let z_levels = 10usize;
-    let stations = 14usize; // along length from stern (-27) to bow (+33)
-    let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(z_levels + 1);
-
-    for iz in 0..=z_levels {
-        let tz = iz as f32 / z_levels as f32;
-        let z = tz * 16.5;
-        // Hull flares wider and sweeps forward toward the pointed prow as Z rises
-        let bow_x = 18.0 + 14.5 * tz.powf(0.72);
-        let stern_x = -26.5 - 1.5 * tz;
-        let max_half_w = 10.5 + 5.0 * tz.powf(0.65);
-
-        let mut ring = Vec::with_capacity(stations * 2);
-        // Starboard side: stern -> bow
-        for s in 0..=stations {
-            let u = s as f32 / stations as f32;
-            let x = stern_x + (bow_x - stern_x) * u;
-            // Smooth hull beam curve: wide amidships, tapers cleanly to 0 at pointed bow
-            let beam = if u < 0.45 {
-                let k = u / 0.45;
-                0.86 + 0.14 * (k * PI * 0.5).sin()
-            } else {
-                let k = (u - 0.45) / 0.55;
-                (1.0 - k * k).max(0.0).powf(0.68)
-            };
-            let y = -max_half_w * beam;
-            ring.push(Vec3::new(x, y, z));
-        }
-        // Port side: bow -> stern (skip duplicate bow tip)
-        for s in (0..stations).rev() {
-            let u = s as f32 / stations as f32;
-            let x = stern_x + (bow_x - stern_x) * u;
-            let beam = if u < 0.45 {
-                let k = u / 0.45;
-                0.86 + 0.14 * (k * PI * 0.5).sin()
-            } else {
-                let k = (u - 0.45) / 0.55;
-                (1.0 - k * k).max(0.0).powf(0.68)
-            };
-            let y = max_half_w * beam;
-            ring.push(Vec3::new(x, y, z));
-        }
-        rings.push(ring);
-    }
-
-    // Stitch hull side quads with outward CCW normals
-    for iz in 0..z_levels {
-        let r0 = &rings[iz];
-        let r1 = &rings[iz + 1];
-        let n = r0.len();
-        for i in 0..n {
-            let j = (i + 1) % n;
-            tris.push(Triangle::new(r0[i], r0[j], r1[j]));
-            tris.push(Triangle::new(r0[i], r1[j], r1[i]));
-        }
-    }
-    // Cap bottom (-Z) and main deck (+Z)
-    if let Some(bot) = rings.first() {
-        let c = Vec3::new(-4.0, 0.0, 0.0);
-        for i in 0..bot.len() {
-            let j = (i + 1) % bot.len();
-            tris.push(Triangle::new(c, bot[j], bot[i]));
-        }
-    }
-    if let Some(top) = rings.last() {
-        let c = Vec3::new(-2.0, 0.0, 16.5);
-        for i in 0..top.len() {
-            let j = (i + 1) % top.len();
-            tris.push(Triangle::new(c, top[i], top[j]));
-        }
-    }
-
-    // 2. Foredeck coaming & stern cargo box
-    push_box(&mut tris, Vec3::new(-25.0, -9.0, 16.5), Vec3::new(-16.0, 9.0, 21.0));
-    push_box(&mut tris, Vec3::new(11.0, -7.5, 16.5), Vec3::new(22.0, 7.5, 19.5));
-
-    // 3. Wheelhouse cabin base sill
-    push_box(&mut tris, Vec3::new(-14.0, -11.0, 16.5), Vec3::new(10.0, 11.0, 22.0));
-
-    // 4. Four corner cabin pillars (leaving open doorways & front bridge window for bridging test)
-    push_box(&mut tris, Vec3::new(-14.0, -11.0, 22.0), Vec3::new(-10.0, -7.2, 34.5));
-    push_box(&mut tris, Vec3::new(-14.0, 7.2, 22.0), Vec3::new(-10.0, 11.0, 34.5));
-    push_box(&mut tris, Vec3::new(6.2, -11.0, 22.0), Vec3::new(10.0, -7.2, 34.5));
-    push_box(&mut tris, Vec3::new(6.2, 7.2, 22.0), Vec3::new(10.0, 11.0, 34.5));
-    // Rear cabin half-bulkhead with porthole frame feel
-    push_box(&mut tris, Vec3::new(-14.0, -7.2, 22.0), Vec3::new(-11.2, 7.2, 27.5));
-
-    // 5. Overhanging wheelhouse roof (tests roof overhang & bridging!)
-    push_box(&mut tris, Vec3::new(-16.0, -12.6, 34.5), Vec3::new(12.2, 12.6, 37.8));
-    push_box(&mut tris, Vec3::new(-14.0, -11.0, 37.8), Vec3::new(10.2, 11.0, 39.2));
-
-    // 6. Hollow cylindrical smokestack chimney with flared top collar
-    push_hollow_cylinder(&mut tris, Vec3::new(-4.5, 0.0, 39.2), 3.6, 2.0, 9.0, 24);
-    push_hollow_cylinder(&mut tris, Vec3::new(-4.5, 0.0, 46.8), 4.2, 2.0, 1.8, 24);
-
-    // 7. Forward bollard post on bow deck
-    push_cylinder(&mut tris, Vec3::new(24.0, 0.0, 16.5), 1.8, 4.0, 14);
-
-    Mesh::from_triangles(tris).unwrap_or_else(|_| make_calibration_cube(20.0))
+    static BOAT_MESH: std::sync::OnceLock<Mesh> = std::sync::OnceLock::new();
+    BOAT_MESH
+        .get_or_init(|| {
+            const ZIP_BYTES: &[u8] = include_bytes!("../assets/samples/boat.stl.zip");
+            let cursor = std::io::Cursor::new(ZIP_BYTES);
+            if let Ok(mut archive) = ZipArchive::new(cursor) {
+                if let Ok(mut entry) = archive.by_index(0) {
+                    let mut stl_bytes = Vec::with_capacity(entry.size() as usize);
+                    if entry.read_to_end(&mut stl_bytes).is_ok() {
+                        if let Ok(mut mesh) = load_stl_bytes(&stl_bytes) {
+                            mesh.fix_winding();
+                            return mesh;
+                        }
+                    }
+                }
+            }
+            make_calibration_cube(20.0)
+        })
+        .clone()
 }
 
 /// Multi-angle Overhang & Clearance Test Plate (35° / 45° / 55° / 65° arches + tolerance pegs).

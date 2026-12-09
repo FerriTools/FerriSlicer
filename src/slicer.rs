@@ -8,8 +8,9 @@ use rayon::prelude::*;
 
 use crate::mesh::{Bounds, SceneObject, Triangle};
 use crate::profiles::{
-    AdhesionType, CalibrationHook, FilamentProfile, GcodeFlavor, InfillPattern, PrinterProfile,
-    ProcessProfile, SupportPattern, SupportType,
+    AdhesionType, CalibrationHook, CounterboreBridging, DraftShieldMode, FilamentProfile,
+    FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern, PrinterProfile, ProcessProfile,
+    SeamPosition, SupportPattern, SupportStyle, SupportType, ThumbnailFormat, WallOrder,
 };
 use crate::support::SupportPlan;
 
@@ -41,38 +42,66 @@ impl Pt2 {
     }
 }
 
+/// Total number of `FeatureKind` categories.
+pub const FEATURE_COUNT: usize = 11;
+
 /// Classification of a toolpath segment (matches OrcaSlicer Preview feature colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FeatureKind {
     OuterWall,
     InnerWall,
+    OverhangWall,
     SparseInfill,
     SolidInfill,
     TopSurface,
+    BottomSurface,
+    Bridge,
     SkirtBrim,
     Support,
     Travel,
 }
 
 impl FeatureKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; FEATURE_COUNT] = [
         Self::OuterWall,
         Self::InnerWall,
+        Self::OverhangWall,
         Self::SparseInfill,
         Self::SolidInfill,
         Self::TopSurface,
+        Self::BottomSurface,
+        Self::Bridge,
         Self::SkirtBrim,
         Self::Support,
         Self::Travel,
     ];
 
+    pub fn index(self) -> usize {
+        match self {
+            Self::OuterWall => 0,
+            Self::InnerWall => 1,
+            Self::OverhangWall => 2,
+            Self::SparseInfill => 3,
+            Self::SolidInfill => 4,
+            Self::TopSurface => 5,
+            Self::BottomSurface => 6,
+            Self::Bridge => 7,
+            Self::SkirtBrim => 8,
+            Self::Support => 9,
+            Self::Travel => 10,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OuterWall => "Outer wall",
             Self::InnerWall => "Inner wall",
+            Self::OverhangWall => "Overhang wall",
             Self::SparseInfill => "Sparse infill",
             Self::SolidInfill => "Internal solid",
             Self::TopSurface => "Top surface",
+            Self::BottomSurface => "Bottom surface",
+            Self::Bridge => "Bridge",
             Self::SkirtBrim => "Skirt / Brim",
             Self::Support => "Support",
             Self::Travel => "Travel",
@@ -83,9 +112,12 @@ impl FeatureKind {
         match self {
             Self::OuterWall => "Outer wall",
             Self::InnerWall => "Inner wall",
+            Self::OverhangWall => "Overhang wall",
             Self::SparseInfill => "Sparse infill",
             Self::SolidInfill => "Internal solid infill",
             Self::TopSurface => "Top surface",
+            Self::BottomSurface => "Bottom surface",
+            Self::Bridge => "Bridge",
             Self::SkirtBrim => "Skirt",
             Self::Support => "Support",
             Self::Travel => "Travel",
@@ -95,14 +127,17 @@ impl FeatureKind {
     /// Clean high-contrast engineering color for Preview rendering.
     pub fn color_rgb(self) -> [u8; 3] {
         match self {
-            Self::OuterWall => [249, 115, 22],   // Crisp orange
-            Self::InnerWall => [250, 204, 21],   // Amber yellow
-            Self::SparseInfill => [239, 68, 68], // Signal red
-            Self::SolidInfill => [168, 85, 247], // Violet
-            Self::TopSurface => [56, 189, 248],  // Cyan blue
-            Self::SkirtBrim => [34, 197, 94],    // Emerald green
-            Self::Support => [16, 185, 129],     // Teal support
-            Self::Travel => [96, 165, 250],      // Light cobalt travel
+            Self::OuterWall => [249, 115, 22],     // Crisp orange
+            Self::InnerWall => [250, 204, 21],     // Amber yellow
+            Self::OverhangWall => [37, 99, 235],   // Royal blue (OrcaSlicer overhang)
+            Self::SparseInfill => [239, 68, 68],   // Signal red
+            Self::SolidInfill => [168, 85, 247],   // Violet
+            Self::TopSurface => [56, 189, 248],    // Cyan blue
+            Self::BottomSurface => [244, 114, 182], // Rose pink
+            Self::Bridge => [59, 130, 246],        // Bridge blue
+            Self::SkirtBrim => [34, 197, 94],      // Emerald green
+            Self::Support => [16, 185, 129],       // Teal support
+            Self::Travel => [96, 165, 250],        // Light cobalt travel
         }
     }
 
@@ -121,6 +156,8 @@ pub struct ToolpathSegment {
     pub flow_mm3_s: f32,
     pub e_delta_mm: f32,
     pub time_s: f32,
+    /// When true, travel stays inside infill and suppresses retraction (`reduce_infill_retraction`).
+    pub no_retract: bool,
 }
 
 /// One complete horizontal slice at height `z`.
@@ -156,7 +193,7 @@ pub struct SliceResult {
     pub estimated_cost: f32,
     pub peak_flow_mm3_s: f32,
     pub peak_speed_mm_s: f32,
-    pub feature_stats: [FeatureStats; 8],
+    pub feature_stats: [FeatureStats; FEATURE_COUNT],
     pub gcode_preview_lines: Vec<String>,
     pub total_gcode_lines: usize,
     pub warnings: Vec<String>,
@@ -246,7 +283,7 @@ pub fn slice_plate(
             estimated_cost: 0.0,
             peak_flow_mm3_s: 0.0,
             peak_speed_mm_s: 0.0,
-            feature_stats: [FeatureStats::default(); 8],
+            feature_stats: [FeatureStats::default(); FEATURE_COUNT],
             gcode_preview_lines: vec!["; Cancelled".to_string()],
             total_gcode_lines: 1,
             warnings: Vec::new(),
@@ -310,34 +347,30 @@ pub fn slice_plate_with_progress(
             estimated_cost: 0.0,
             peak_flow_mm3_s: 0.0,
             peak_speed_mm_s: 0.0,
-            feature_stats: [FeatureStats::default(); 8],
+            feature_stats: [FeatureStats::default(); FEATURE_COUNT],
             gcode_preview_lines: vec!["; No visible objects on plate".to_string()],
             total_gcode_lines: 1,
             warnings,
         });
     }
 
-    // Build layer Z heights cleanly.
+    // Build layer Z heights cleanly:
+    // - `print_z` is the physical nozzle height (top of layer: `first_h` for layer 0, then `+ layer_h`).
+    // - `slice_z` is the mid-layer intersection plane (`print_z - lh * 0.5`).
     let first_h = process.first_layer_height.clamp(0.05, 0.6);
     let layer_h = process.layer_height.clamp(0.04, 0.6);
-    let mut layer_specs: Vec<(usize, f32, f32)> = Vec::new();
-    let mut z = first_h * 0.5;
+    let mut layer_specs: Vec<(usize, f32, f32, f32)> = Vec::new();
+    let mut print_z = first_h;
     let mut idx = 0usize;
-    while z < bounds.max.z && idx < 4000 {
+    while (print_z - layer_h * 0.5) < bounds.max.z && idx < 4000 {
         let h = if idx == 0 { first_h } else { layer_h };
-        layer_specs.push((idx, z, h));
-        z += layer_h;
+        let slice_z = (print_z - h * 0.5).max(0.01);
+        layer_specs.push((idx, slice_z, print_z, h));
+        print_z += layer_h;
         idx += 1;
     }
     let total_layers = layer_specs.len();
     progress.total_layers.store(total_layers, Ordering::Relaxed);
-
-    if progress.cancel.load(Ordering::Relaxed) {
-        return None;
-    }
-
-    progress.stage.store(1, Ordering::Relaxed);
-    let support_plan = SupportPlan::build(&all_tris, &bounds, process, layer_h);
 
     if progress.cancel.load(Ordering::Relaxed) {
         return None;
@@ -353,17 +386,61 @@ pub fn slice_plate_with_progress(
         })
         .collect();
 
+    // Pass 1 (parallel): Extract & stitch 2D contours for all layers so supports, bridges,
+    // overhangs, and intermediate top/bottom shells can inspect neighboring layers accurately.
+    let res_tol = process.resolution_mm.clamp(0.002, 0.08);
+    let all_contours: Vec<Vec<Vec<Pt2>>> = layer_specs
+        .par_iter()
+        .map(|&(_layer_idx, slice_z, _print_z, _lh)| {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let mut raw_segs: Vec<(Pt2, Pt2)> = Vec::new();
+            for (tri, &(zmin, zmax)) in all_tris.iter().zip(tri_z_bounds.iter()) {
+                if slice_z < zmin || slice_z > zmax || (zmax - zmin) < 1e-6 {
+                    continue;
+                }
+                if let Some(seg) = intersect_triangle_z(tri, slice_z) {
+                    if seg.0.dist_sq(seg.1) > 1e-8 {
+                        raw_segs.push(seg);
+                    }
+                }
+            }
+            stitch_contours(&raw_segs, res_tol)
+        })
+        .collect();
+
+    if progress.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let layer_print_zs: Vec<f32> = layer_specs.iter().map(|&(_, _, pz, _)| pz).collect();
+
+    progress.stage.store(1, Ordering::Relaxed);
+    let support_plan = SupportPlan::build_with_layers(
+        &all_tris,
+        &bounds,
+        &all_contours,
+        &layer_print_zs,
+        process,
+        layer_h,
+    );
+
+    if progress.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let fil_area = PI * (filament.diameter_mm * 0.5).powi(2);
 
     progress.stage.store(2, Ordering::Relaxed);
-    // Parallel slice all layers across CPU cores with Rayon + live progress & cancellation!
+    // Pass 2 (parallel): Generate walls, top/bottom shells, bridges, infill, and supports.
     let layers: Vec<SlicedLayer> = layer_specs
         .par_iter()
-        .map(|&(layer_idx, slice_z, lh)| {
+        .map(|&(layer_idx, _slice_z, print_z, lh)| {
             if progress.cancel.load(Ordering::Relaxed) {
                 return SlicedLayer {
                     index: layer_idx,
-                    z: slice_z,
+                    z: print_z,
                     layer_height: lh,
                     segments: Vec::new(),
                     layer_time_s: 0.0,
@@ -374,10 +451,10 @@ pub fn slice_plate_with_progress(
             let layer = slice_single_layer(
                 layer_idx,
                 total_layers,
-                slice_z,
+                print_z,
                 lh,
-                &all_tris,
-                &tri_z_bounds,
+                &bounds,
+                &all_contours,
                 &support_plan,
                 printer,
                 filament,
@@ -401,13 +478,13 @@ pub fn slice_plate_with_progress(
     let mut total_filament_mm = 0.0_f32;
     let mut peak_flow = 0.0_f32;
     let mut peak_speed = 0.0_f32;
-    let mut feature_stats = [FeatureStats::default(); 8];
+    let mut feature_stats = [FeatureStats::default(); FEATURE_COUNT];
 
     for layer in &layers {
         total_time_s += layer.layer_time_s;
         total_filament_mm += layer.filament_mm;
         for seg in &layer.segments {
-            let fi = feature_index(seg.kind);
+            let fi = seg.kind.index();
             feature_stats[fi].time_s += seg.time_s;
             feature_stats[fi].filament_mm += seg.e_delta_mm;
             feature_stats[fi].segment_count += 1;
@@ -423,6 +500,19 @@ pub fn slice_plate_with_progress(
 
     if support_plan.has_overhangs && !process.enable_support {
         warnings.push("Overhangs detected — consider enabling supports.".to_string());
+    }
+    if filament.abrasive && !printer.nozzle_type.handles_abrasive() {
+        warnings.push(format!(
+            "Abrasive filament ({}) on {} nozzle — Hardened Steel recommended.",
+            filament.display_name(),
+            printer.nozzle_type.label()
+        ));
+    }
+    if filament.needs_enclosure && !printer.enclosed {
+        warnings.push(format!(
+            "{} recommends an enclosed chamber ({} is open-frame).",
+            filament.material, printer.name
+        ));
     }
 
     let mut result = SliceResult {
@@ -449,17 +539,214 @@ pub fn slice_plate_with_progress(
     Some(result)
 }
 
-fn feature_index(k: FeatureKind) -> usize {
-    match k {
-        FeatureKind::OuterWall => 0,
-        FeatureKind::InnerWall => 1,
-        FeatureKind::SparseInfill => 2,
-        FeatureKind::SolidInfill => 3,
-        FeatureKind::TopSurface => 4,
-        FeatureKind::SkirtBrim => 5,
-        FeatureKind::Support => 6,
-        FeatureKind::Travel => 7,
+/// Procedural Fuzzy Skin displacement along outward 2D edge normals.
+fn apply_fuzzy_skin(
+    poly: &[Pt2],
+    thickness: f32,
+    point_dist: f32,
+    noise: FuzzySkinNoise,
+    z: f32,
+) -> Vec<Pt2> {
+    let n = poly.len();
+    if n < 3 || thickness < 0.01 {
+        return poly.to_vec();
     }
+    let step = point_dist.clamp(0.2, 4.0);
+    let amp = thickness.clamp(0.02, 1.5);
+    let mut out = Vec::with_capacity(n * 2);
+
+    let eval_noise = |x: f32, y: f32, z: f32| -> f32 {
+        match noise {
+            FuzzySkinNoise::Classic => {
+                let h = ((x * 12.9898 + y * 78.233 + z * 37.719).sin() * 43_758.547).fract();
+                (h * 2.0 - 1.0).clamp(-1.0, 1.0)
+            }
+            FuzzySkinNoise::Perlin => {
+                let v = (x * 0.9 + z * 0.7).sin() * (y * 0.9 - z * 0.5).cos()
+                    + 0.5 * (x * 2.1 - y * 1.7 + z * 1.3).sin();
+                (v / 1.5).clamp(-1.0, 1.0)
+            }
+            FuzzySkinNoise::Billow => {
+                let v = ((x * 1.1 + z * 0.8).sin() * (y * 1.1 + z * 0.6).cos()).abs();
+                v * 2.0 - 1.0
+            }
+            FuzzySkinNoise::Ridged => {
+                let v = 1.0 - ((x * 1.1 + z * 0.8).sin() * (y * 1.1 - z * 0.6).cos()).abs();
+                v * 2.0 - 1.0
+            }
+        }
+    };
+
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            continue;
+        }
+        let nx = dy / len;
+        let ny = -dx / len;
+        let sub = ((len / step).ceil() as usize).clamp(1, 64);
+        for s in 0..sub {
+            let t = s as f32 / sub as f32;
+            let px = a.x + dx * t;
+            let py = a.y + dy * t;
+            let disp = eval_noise(px, py, z) * amp;
+            out.push(Pt2::new(px + nx * disp, py + ny * disp));
+        }
+    }
+    if out.len() >= 3 {
+        out
+    } else {
+        poly.to_vec()
+    }
+}
+
+fn rotate_for_seam(
+    poly: &[Pt2],
+    seam: SeamPosition,
+    cursor: Pt2,
+    layer_idx: usize,
+    stagger_step: usize,
+) -> Vec<Pt2> {
+    let n = poly.len();
+    if n < 3 {
+        return poly.to_vec();
+    }
+    let base_idx = match seam {
+        SeamPosition::Aligned => {
+            // Consistent back-left corner alignment (max y, then min x)
+            poly.iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    (a.y - a.x * 0.15)
+                        .partial_cmp(&(b.y - b.x * 0.15))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        }
+        SeamPosition::Back => poly
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0),
+        SeamPosition::Nearest => poly
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                a.dist_sq(cursor)
+                    .partial_cmp(&b.dist_sq(cursor))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0),
+        SeamPosition::Random => (layer_idx.wrapping_mul(2_654_435_761)) % n,
+    };
+    let start_idx = (base_idx + stagger_step * (n / 4).max(1)) % n;
+    let mut out = Vec::with_capacity(n);
+    out.extend_from_slice(&poly[start_idx..]);
+    out.extend_from_slice(&poly[..start_idx]);
+    out
+}
+
+/// Route a travel move along the interior of an outer contour when `avoid_crossing_wall` is enabled
+/// and the straight line crosses outside the model silhouette.
+fn route_travel_avoid_wall(
+    from: Pt2,
+    to: Pt2,
+    contours: &[Vec<Pt2>],
+    max_detour: f32,
+) -> Option<Vec<Pt2>> {
+    let direct = from.dist(to);
+    if direct < 1.5 {
+        return None;
+    }
+    // Check if straight line stays inside model contours (sample 3 interior points)
+    let mut crosses_out = false;
+    for &t in &[0.25_f32, 0.5, 0.75] {
+        let p = Pt2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+        if !point_in_contours(p, contours) {
+            crosses_out = true;
+            break;
+        }
+    }
+    if !crosses_out {
+        return None;
+    }
+    // Find an outer CCW contour containing or near both endpoints
+    let outer = contours
+        .iter()
+        .filter(|c| signed_area_2d(c) > 4.0)
+        .min_by(|a, b| {
+            let da = a.iter().map(|p| p.dist_sq(from)).fold(f32::INFINITY, f32::min);
+            let db = b.iter().map(|p| p.dist_sq(from)).fold(f32::INFINITY, f32::min);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+    let inset = offset_polygon(outer, -0.8);
+    let ring = if inset.len() >= 4 { &inset } else { outer };
+    let n = ring.len();
+    let i_from = ring
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.dist_sq(from)
+                .partial_cmp(&b.dist_sq(from))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)?;
+    let i_to = ring
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            a.dist_sq(to)
+                .partial_cmp(&b.dist_sq(to))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)?;
+    if i_from == i_to {
+        return None;
+    }
+
+    // Compare forward vs backward walk around `ring`
+    let mut fwd = Vec::new();
+    let mut fwd_len = 0.0_f32;
+    let mut idx = i_from;
+    fwd.push(ring[idx]);
+    while idx != i_to {
+        let next = (idx + 1) % n;
+        fwd_len += ring[idx].dist(ring[next]);
+        idx = next;
+        fwd.push(ring[idx]);
+    }
+
+    let mut bwd = Vec::new();
+    let mut bwd_len = 0.0_f32;
+    idx = i_from;
+    bwd.push(ring[idx]);
+    while idx != i_to {
+        let prev = (idx + n - 1) % n;
+        bwd_len += ring[idx].dist(ring[prev]);
+        idx = prev;
+        bwd.push(ring[idx]);
+    }
+
+    let (best_path, best_len) = if fwd_len <= bwd_len {
+        (fwd, fwd_len)
+    } else {
+        (bwd, bwd_len)
+    };
+    if max_detour > 0.1 && best_len > direct + max_detour {
+        return None;
+    }
+    let mut full = Vec::with_capacity(best_path.len() + 2);
+    full.push(from);
+    full.extend(best_path);
+    full.push(to);
+    Some(full)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -468,8 +755,8 @@ fn slice_single_layer(
     total_layers: usize,
     z: f32,
     lh: f32,
-    tris: &[Triangle],
-    tri_z_bounds: &[(f32, f32)],
+    model_bounds: &Bounds,
+    all_contours: &[Vec<Vec<Pt2>>],
     support_plan: &SupportPlan,
     printer: &PrinterProfile,
     filament: &FilamentProfile,
@@ -477,23 +764,17 @@ fn slice_single_layer(
     calibration: &CalibrationHook,
     fil_area: f32,
 ) -> SlicedLayer {
-    // 1. Intersect triangles with plane Z = z.
-    let mut raw_segs: Vec<(Pt2, Pt2)> = Vec::new();
-    for (tri, &(zmin, zmax)) in tris.iter().zip(tri_z_bounds.iter()) {
-        if z < zmin || z > zmax || (zmax - zmin) < 1e-6 {
-            continue;
-        }
-        if let Some(seg) = intersect_triangle_z(tri, z) {
-            if seg.0.dist_sq(seg.1) > 1e-6 {
-                raw_segs.push(seg);
-            }
-        }
-    }
+    let contours = all_contours
+        .get(layer_idx)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let prev_contours = layer_idx
+        .checked_sub(1)
+        .and_then(|i| all_contours.get(i))
+        .map(Vec::as_slice);
+    let next_contours = all_contours.get(layer_idx + 1).map(Vec::as_slice);
 
-    // 2. Stitch raw segments into closed 2D contours.
-    let contours = stitch_contours(&raw_segs);
-
-    // 3. Determine calibration volumetric/temp/PA note for this layer.
+    // 1. Determine calibration volumetric/temp/PA note for this layer.
     let mut vol_cap = filament.max_volumetric_speed;
     let custom_gcode_note = match calibration {
         CalibrationHook::None => None,
@@ -555,27 +836,109 @@ fn slice_single_layer(
             return;
         }
         if has_cursor && cursor.dist_sq(pts[0]) > 0.04 {
-            let travel_seg = make_segment(
-                cursor,
-                pts[0],
-                FeatureKind::Travel,
-                0.0,
-                lh,
-                printer,
-                filament,
-                process,
-                layer_idx == 0,
-                vol_cap,
-                fil_area,
-            );
-            segments.push(travel_seg);
+            let target = pts[0];
+            let mid = Pt2::new((cursor.x + target.x) * 0.5, (cursor.y + target.y) * 0.5);
+            let inside_infill = process.reduce_infill_retraction
+                && matches!(
+                    kind,
+                    FeatureKind::SparseInfill
+                        | FeatureKind::SolidInfill
+                        | FeatureKind::TopSurface
+                        | FeatureKind::BottomSurface
+                        | FeatureKind::InnerWall
+                )
+                && point_in_contours(cursor, contours)
+                && point_in_contours(target, contours)
+                && point_in_contours(mid, contours);
+
+            if process.avoid_crossing_wall {
+                if let Some(detour) = route_travel_avoid_wall(
+                    cursor,
+                    target,
+                    contours,
+                    process.avoid_crossing_wall_max_detour,
+                ) {
+                    for pair in detour.windows(2) {
+                        if pair[0].dist_sq(pair[1]) > 1e-4 {
+                            let mut seg = make_segment(
+                                pair[0],
+                                pair[1],
+                                FeatureKind::Travel,
+                                0.0,
+                                lh,
+                                printer,
+                                filament,
+                                process,
+                                layer_idx == 0,
+                                vol_cap,
+                                fil_area,
+                            );
+                            seg.no_retract = inside_infill;
+                            segments.push(seg);
+                        }
+                    }
+                } else {
+                    let mut travel_seg = make_segment(
+                        cursor,
+                        target,
+                        FeatureKind::Travel,
+                        0.0,
+                        lh,
+                        printer,
+                        filament,
+                        process,
+                        layer_idx == 0,
+                        vol_cap,
+                        fil_area,
+                    );
+                    travel_seg.no_retract = inside_infill;
+                    segments.push(travel_seg);
+                }
+            } else {
+                let mut travel_seg = make_segment(
+                    cursor,
+                    target,
+                    FeatureKind::Travel,
+                    0.0,
+                    lh,
+                    printer,
+                    filament,
+                    process,
+                    layer_idx == 0,
+                    vol_cap,
+                    fil_area,
+                );
+                travel_seg.no_retract = inside_infill;
+                segments.push(travel_seg);
+            }
         }
+        let seg_start_idx = segments.len();
         for pair in pts.windows(2) {
             if pair[0].dist_sq(pair[1]) > 1e-5 {
+                let seg_kind = if kind == FeatureKind::OuterWall
+                    && layer_idx > 0
+                    && process.detect_overhang_wall
+                {
+                    if let Some(prev) = prev_contours {
+                        let mid = Pt2::new(
+                            (pair[0].x + pair[1].x) * 0.5,
+                            (pair[0].y + pair[1].y) * 0.5,
+                        );
+                        if !point_in_contours(mid, prev) {
+                            FeatureKind::OverhangWall
+                        } else {
+                            kind
+                        }
+                    } else {
+                        kind
+                    }
+                } else {
+                    kind
+                };
                 segments.push(make_segment(
                     pair[0],
                     pair[1],
-                    kind,
+                    seg_kind,
                     line_w,
                     lh,
                     printer,
@@ -589,11 +952,46 @@ fn slice_single_layer(
         }
         if closed && pts.len() >= 3 {
             let last = *pts.last().unwrap_or(&pts[0]);
-            if last.dist_sq(pts[0]) > 1e-5 {
+            let mut close_end = pts[0];
+            let close_len = last.dist(close_end);
+            // Apply seam_gap_pct pressure-relief gap on closed wall loops
+            if matches!(kind, FeatureKind::OuterWall | FeatureKind::InnerWall)
+                && process.seam_gap_pct > 0.1
+                && close_len > 0.05
+            {
+                let gap = ((process.seam_gap_pct / 100.0).clamp(0.0, 0.5) * line_w)
+                    .min(close_len * 0.45);
+                let frac = (close_len - gap) / close_len;
+                close_end = Pt2::new(
+                    last.x + (close_end.x - last.x) * frac,
+                    last.y + (close_end.y - last.y) * frac,
+                );
+            }
+            if last.dist_sq(close_end) > 1e-5 {
+                let seg_kind = if kind == FeatureKind::OuterWall
+                    && layer_idx > 0
+                    && process.detect_overhang_wall
+                {
+                    if let Some(prev) = prev_contours {
+                        let mid = Pt2::new(
+                            (last.x + close_end.x) * 0.5,
+                            (last.y + close_end.y) * 0.5,
+                        );
+                        if !point_in_contours(mid, prev) {
+                            FeatureKind::OverhangWall
+                        } else {
+                            kind
+                        }
+                    } else {
+                        kind
+                    }
+                } else {
+                    kind
+                };
                 segments.push(make_segment(
                     last,
-                    pts[0],
-                    kind,
+                    close_end,
+                    seg_kind,
                     line_w,
                     lh,
                     printer,
@@ -604,18 +1002,132 @@ fn slice_single_layer(
                     fil_area,
                 ));
             }
-            cursor = pts[0];
+            cursor = close_end;
+            // Small perimeter slowdown when loop perimeter <= small_perimeter_threshold
+            if kind == FeatureKind::OuterWall
+                && process.small_perimeter_threshold > 0.1
+                && process.small_perimeter_speed_pct < 99.5
+            {
+                let perim_len: f32 = segments[seg_start_idx..]
+                    .iter()
+                    .filter(|s| s.kind.is_extrusion())
+                    .map(|s| s.from.dist(s.to))
+                    .sum();
+                if perim_len > 0.05 && perim_len <= process.small_perimeter_threshold {
+                    let mult = (process.small_perimeter_speed_pct / 100.0).clamp(0.15, 1.0);
+                    for seg in &mut segments[seg_start_idx..] {
+                        if seg.kind.is_extrusion() {
+                            let new_spd = (seg.speed_mm_s * mult).max(5.0);
+                            let ratio = seg.speed_mm_s / new_spd;
+                            seg.speed_mm_s = new_spd;
+                            seg.flow_mm3_s /= ratio;
+                            seg.time_s *= ratio;
+                        }
+                    }
+                }
+            }
         } else {
             cursor = *pts.last().unwrap_or(&pts[0]);
         }
         has_cursor = true;
     };
 
-    // 4. Layer 0 Skirt, Brim (Outer / Inner+Outer), or Raft adhesion.
+    // 2. Layer 0 Adhesion (Skirt / AutoBrim / Brim / BrimEars / Raft), multi-layer Skirt, Draft Shield & Prime Tower.
     let first_lw = process.first_layer_line_width.max(0.25);
+    let skirt_layers = process.skirt_height.max(1);
+    if layer_idx > 0
+        && layer_idx < skirt_layers
+        && process.adhesion == AdhesionType::Skirt
+        && process.skirt_loops > 0
+    {
+        if let Some(base_c) = all_contours.first().filter(|c| !c.is_empty()) {
+            let (min_x, max_x, min_y, max_y) = contours_bbox(base_c);
+            for loop_i in 0..process.skirt_loops.min(8) {
+                let pad = process.skirt_distance.max(0.5) + loop_i as f32 * (first_lw + 0.05);
+                let rect = [
+                    Pt2::new(min_x - pad, min_y - pad),
+                    Pt2::new(max_x + pad, min_y - pad),
+                    Pt2::new(max_x + pad, max_y + pad),
+                    Pt2::new(min_x - pad, max_y + pad),
+                ];
+                push_path(&rect, true, FeatureKind::SkirtBrim, process.line_width);
+            }
+        }
+    }
+
+    // Protective Draft Shield wall around model bounding box (Disabled / Limited / Enabled)
+    let emit_draft_shield = match process.draft_shield {
+        DraftShieldMode::Disabled => false,
+        DraftShieldMode::Limited => layer_idx < 10,
+        DraftShieldMode::Enabled => true,
+    };
+    if emit_draft_shield && !contours.is_empty() {
+        let pad = process.skirt_distance.max(3.5);
+        let rect = [
+            Pt2::new(model_bounds.min.x - pad, model_bounds.min.y - pad),
+            Pt2::new(model_bounds.max.x + pad, model_bounds.min.y - pad),
+            Pt2::new(model_bounds.max.x + pad, model_bounds.max.y + pad),
+            Pt2::new(model_bounds.min.x - pad, model_bounds.max.y + pad),
+        ];
+        push_path(&rect, true, FeatureKind::SkirtBrim, process.line_width);
+    }
+
+    // Multimaterial Wipe / Prime Tower
+    if process.prime_tower && (!process.wipe_tower_no_sparse_layers || layer_idx == 0) {
+        let tw = process.prime_tower_width.clamp(12.0, 80.0);
+        let td = (process.prime_volume / (tw * lh.max(0.05))).clamp(6.0, 30.0);
+        let half_x = printer.build_volume.x * 0.5 - tw * 0.5 - 4.0;
+        let half_y = printer.build_volume.y * 0.5 - td * 0.5 - 4.0;
+        let cx = (process.wipe_tower_x - printer.build_volume.x * 0.5).clamp(-half_x, half_x);
+        let cy = (process.wipe_tower_y - printer.build_volume.y * 0.5).clamp(-half_y, half_y);
+        let tower_rect = [
+            Pt2::new(cx - tw * 0.5, cy - td * 0.5),
+            Pt2::new(cx + tw * 0.5, cy - td * 0.5),
+            Pt2::new(cx + tw * 0.5, cy + td * 0.5),
+            Pt2::new(cx - tw * 0.5, cy + td * 0.5),
+        ];
+        if layer_idx == 0 && process.wipe_tower_brim_width > 0.2 {
+            let brim_loops = (process.wipe_tower_brim_width / first_lw)
+                .ceil()
+                .clamp(1.0, 10.0) as usize;
+            for bi in 1..=brim_loops {
+                let off = bi as f32 * first_lw;
+                let br = [
+                    Pt2::new(cx - tw * 0.5 - off, cy - td * 0.5 - off),
+                    Pt2::new(cx + tw * 0.5 + off, cy - td * 0.5 - off),
+                    Pt2::new(cx + tw * 0.5 + off, cy + td * 0.5 + off),
+                    Pt2::new(cx - tw * 0.5 - off, cy + td * 0.5 + off),
+                ];
+                push_path(&br, true, FeatureKind::SkirtBrim, first_lw);
+            }
+        }
+        push_path(&tower_rect, true, FeatureKind::SkirtBrim, process.line_width);
+        let purge_lines = hatch_polygons(
+            &[tower_rect.to_vec()],
+            &[],
+            process.line_width * 1.4,
+            if layer_idx.is_multiple_of(2) { 0.0 } else { 90.0 },
+        );
+        for (a, b) in purge_lines {
+            push_path(&[a, b], false, FeatureKind::SolidInfill, process.line_width);
+        }
+    }
+
     if layer_idx == 0 && !contours.is_empty() {
-        let (min_x, max_x, min_y, max_y) = contours_bbox(&contours);
-        match process.adhesion {
+        let (min_x, max_x, min_y, max_y) = contours_bbox(contours);
+        let footprint_min = (max_x - min_x).min(max_y - min_y).max(1.0);
+        let needs_auto_brim = (model_bounds.size().z / footprint_min) > 1.15;
+        let effective_adhesion = if process.adhesion == AdhesionType::AutoBrim {
+            if needs_auto_brim {
+                AdhesionType::Brim
+            } else {
+                AdhesionType::None
+            }
+        } else {
+            process.adhesion
+        };
+
+        match effective_adhesion {
             AdhesionType::Skirt => {
                 for loop_i in 0..process.skirt_loops.min(8) {
                     let pad = process.skirt_distance.max(0.5) + loop_i as f32 * (first_lw + 0.05);
@@ -629,11 +1141,16 @@ fn slice_single_layer(
                 }
             }
             AdhesionType::Brim | AdhesionType::BrimInnerOuter => {
-                let loops = (process.brim_width / first_lw).ceil().clamp(1.0, 18.0) as usize;
-                let include_inner = process.adhesion == AdhesionType::BrimInnerOuter;
+                let brim_w = if process.brim_width > 0.1 {
+                    process.brim_width
+                } else {
+                    4.0
+                };
+                let loops = (brim_w / first_lw).ceil().clamp(1.0, 18.0) as usize;
+                let include_inner = effective_adhesion == AdhesionType::BrimInnerOuter;
                 for loop_i in 0..loops {
                     let offset = process.brim_object_gap + (loop_i + 1) as f32 * first_lw;
-                    for poly in &contours {
+                    for poly in contours {
                         let area = signed_area_2d(poly);
                         if area > 0.0 {
                             let expanded = offset_polygon(poly, offset);
@@ -644,6 +1161,68 @@ fn slice_single_layer(
                             let inner_brim = offset_polygon(poly, -offset);
                             if inner_brim.len() >= 3 {
                                 push_path(&inner_brim, true, FeatureKind::SkirtBrim, first_lw);
+                            }
+                        }
+                    }
+                }
+            }
+            AdhesionType::BrimEars => {
+                // Mouse-ear brim discs strictly on sharp convex corners (< brim_ears_max_angle)
+                let ear_r = process.brim_width.clamp(3.0, 12.0);
+                let min_edge = process.brim_ears_detection_length.max(0.5);
+                let max_ang = process.brim_ears_max_angle.clamp(30.0, 175.0);
+                let rings = (ear_r / first_lw).ceil().clamp(2.0, 16.0) as usize;
+                let mut placed_ears: Vec<Pt2> = Vec::new();
+                for poly in contours {
+                    if signed_area_2d(poly) <= 0.0 || poly.len() < 3 {
+                        continue;
+                    }
+                    let n = poly.len();
+                    for i in 0..n {
+                        let prev = poly[(i + n - 1) % n];
+                        let curr = poly[i];
+                        let next = poly[(i + 1) % n];
+                        let e1x = prev.x - curr.x;
+                        let e1y = prev.y - curr.y;
+                        let e2x = next.x - curr.x;
+                        let e2y = next.y - curr.y;
+                        let l1 = (e1x * e1x + e1y * e1y).sqrt();
+                        let l2 = (e2x * e2x + e2y * e2y).sqrt();
+                        if l1 < min_edge || l2 < min_edge {
+                            continue;
+                        }
+                        // For CCW polygon, convex corner has (curr - prev) x (next - curr) > 0
+                        let cross = (-e1x) * e2y - (-e1y) * e2x;
+                        if cross <= 0.0 {
+                            continue;
+                        }
+                        let cos_a = ((e1x * e2x + e1y * e2y) / (l1 * l2)).clamp(-1.0, 1.0);
+                        let interior_deg = cos_a.acos().to_degrees();
+                        if interior_deg > max_ang {
+                            continue;
+                        }
+                        if placed_ears.iter().any(|p| p.dist(curr) < ear_r * 1.1) {
+                            continue;
+                        }
+                        placed_ears.push(curr);
+                        for r_i in 1..=rings {
+                            let r = process.brim_object_gap + r_i as f32 * first_lw;
+                            let segs = 20usize;
+                            let mut arc = Vec::with_capacity(segs + 1);
+                            for k in 0..=segs {
+                                let a = (k as f32 / segs as f32) * 2.0 * PI;
+                                let pt = Pt2::new(curr.x + r * a.cos(), curr.y + r * a.sin());
+                                if !point_in_contours(pt, contours) {
+                                    arc.push(pt);
+                                } else if arc.len() >= 2 {
+                                    push_path(&arc, false, FeatureKind::SkirtBrim, first_lw);
+                                    arc.clear();
+                                } else {
+                                    arc.clear();
+                                }
+                            }
+                            if arc.len() >= 2 {
+                                push_path(&arc, false, FeatureKind::SkirtBrim, first_lw);
                             }
                         }
                     }
@@ -662,12 +1241,12 @@ fn slice_single_layer(
                     push_path(&[a, b], false, FeatureKind::SkirtBrim, first_lw);
                 }
             }
-            AdhesionType::None => {}
+            AdhesionType::None | AdhesionType::AutoBrim => {}
         }
     }
 
-    // 5. Outer wall + Inner wall loops (respecting Spiral Vase, Alternate Extra Wall,
-    //    Elephant Foot Compensation on Layer 0, and XY Contour/Hole Compensation).
+    // 3. Outer wall + Inner wall loops (respecting wall_order, seam_position, Spiral Vase,
+    //    Alternate Extra Wall, Elephant Foot Compensation on Layer 0, and XY Contour/Hole Compensation).
     let base_walls = if process.spiral_vase_mode {
         1
     } else {
@@ -687,9 +1266,9 @@ fn slice_single_layer(
     let inner_spacing = rounded_rectangle_extrusion_spacing(inner_lw, lh);
 
     let mut inner_fill_polys: Vec<Vec<Pt2>> = Vec::new();
-    for poly in &contours {
+    let mut seam_ref = Pt2::new(0.0, 0.0);
+    for poly in contours {
         let is_ccw = signed_area_2d(poly) >= 0.0;
-        // Apply XY contour/hole compensation and Layer 0 elephant foot compensation.
         let mut comp = if is_ccw {
             process.xy_contour_compensation
                 - if layer_idx == 0 {
@@ -708,71 +1287,189 @@ fn slice_single_layer(
             poly.clone()
         };
 
-        // Outer wall
-        push_path(&adjusted_outer, true, FeatureKind::OuterWall, outer_lw);
+        // Optional procedural Fuzzy Skin on outer walls (or all walls)
+        let fuzzy_active = process.fuzzy_skin != FuzzySkinMode::None
+            && (layer_idx > 0 || process.fuzzy_skin_first_layer)
+            && (is_ccw || process.fuzzy_skin == FuzzySkinMode::AllWalls);
+        let outer_for_print = if fuzzy_active {
+            apply_fuzzy_skin(
+                &adjusted_outer,
+                process.fuzzy_skin_thickness,
+                process.fuzzy_skin_point_dist,
+                process.fuzzy_skin_noise_type,
+                z,
+            )
+        } else {
+            adjusted_outer.clone()
+        };
 
-        // Inner walls (exact OrcaSlicer rounded-rectangle spacing from 0x238c5b0)
-        let mut current = adjusted_outer;
-        for w in 1..base_walls {
+        // Precompute inner wall loops so we can emit in configured `wall_order`.
+        let mut inner_loops: Vec<Vec<Pt2>> = Vec::new();
+        let mut current = adjusted_outer.clone();
+        for _w in 1..base_walls {
             let delta = if is_ccw {
                 -inner_spacing
             } else {
                 inner_spacing
             };
             let next = offset_polygon(&current, delta);
-            if next.len() >= 3 && signed_area_2d(&next).abs() > 1.5 {
-                push_path(&next, true, FeatureKind::InnerWall, inner_lw);
+            if next.len() >= 3 && signed_area_2d(&next).abs() > 0.6 {
+                inner_loops.push(next.clone());
                 current = next;
             } else {
-                let _ = w;
                 break;
             }
         }
+
+        let stagger = |w_idx: usize| -> usize {
+            if process.staggered_inner_seams {
+                w_idx + 1
+            } else {
+                0
+            }
+        };
+
+        match process.wall_order {
+            WallOrder::InnerOuter => {
+                for (w_idx, loop_poly) in inner_loops.iter().rev().enumerate() {
+                    let oriented = rotate_for_seam(
+                        loop_poly,
+                        process.seam_position,
+                        seam_ref,
+                        layer_idx,
+                        stagger(w_idx),
+                    );
+                    if let Some(&p) = oriented.first() {
+                        seam_ref = p;
+                    }
+                    push_path(&oriented, true, FeatureKind::InnerWall, inner_lw);
+                }
+                let outer_oriented = rotate_for_seam(
+                    &outer_for_print,
+                    process.seam_position,
+                    seam_ref,
+                    layer_idx,
+                    0,
+                );
+                if let Some(&p) = outer_oriented.first() {
+                    seam_ref = p;
+                }
+                push_path(&outer_oriented, true, FeatureKind::OuterWall, outer_lw);
+            }
+            WallOrder::OuterInner => {
+                let outer_oriented = rotate_for_seam(
+                    &outer_for_print,
+                    process.seam_position,
+                    seam_ref,
+                    layer_idx,
+                    0,
+                );
+                if let Some(&p) = outer_oriented.first() {
+                    seam_ref = p;
+                }
+                push_path(&outer_oriented, true, FeatureKind::OuterWall, outer_lw);
+                for (w_idx, loop_poly) in inner_loops.iter().enumerate() {
+                    let oriented = rotate_for_seam(
+                        loop_poly,
+                        process.seam_position,
+                        seam_ref,
+                        layer_idx,
+                        stagger(w_idx),
+                    );
+                    if let Some(&p) = oriented.first() {
+                        seam_ref = p;
+                    }
+                    push_path(&oriented, true, FeatureKind::InnerWall, inner_lw);
+                }
+            }
+            WallOrder::InnerOuterInner => {
+                // First inner wall, then outer wall, then remaining inner walls (OrcaSlicer Inner/Outer/Inner)
+                if let Some(first_inner) = inner_loops.first() {
+                    let oriented = rotate_for_seam(
+                        first_inner,
+                        process.seam_position,
+                        seam_ref,
+                        layer_idx,
+                        stagger(0),
+                    );
+                    if let Some(&p) = oriented.first() {
+                        seam_ref = p;
+                    }
+                    push_path(&oriented, true, FeatureKind::InnerWall, inner_lw);
+                }
+                let outer_oriented = rotate_for_seam(
+                    &outer_for_print,
+                    process.seam_position,
+                    seam_ref,
+                    layer_idx,
+                    0,
+                );
+                if let Some(&p) = outer_oriented.first() {
+                    seam_ref = p;
+                }
+                push_path(&outer_oriented, true, FeatureKind::OuterWall, outer_lw);
+                for (w_idx, loop_poly) in inner_loops.iter().skip(1).enumerate() {
+                    let oriented = rotate_for_seam(
+                        loop_poly,
+                        process.seam_position,
+                        seam_ref,
+                        layer_idx,
+                        stagger(w_idx + 1),
+                    );
+                    if let Some(&p) = oriented.first() {
+                        seam_ref = p;
+                    }
+                    push_path(&oriented, true, FeatureKind::InnerWall, inner_lw);
+                }
+            }
+        }
+
         if is_ccw {
             let overlap = (1.0 - (process.infill_wall_overlap_pct / 100.0).clamp(0.0, 0.5)) * 0.5;
             let inset = offset_polygon(&current, -(inner_lw * overlap));
-            if inset.len() >= 3 && signed_area_2d(&inset) > 1.0 {
+            if inset.len() >= 3 && signed_area_2d(&inset) > 0.5 {
                 inner_fill_polys.push(inset);
             }
         }
     }
 
-    // 6. Solid Top/Bottom shells vs Sparse Infill (+ Top Surface Ironing pass).
-    let is_bottom = layer_idx < process.bottom_shell_layers;
-    let is_top_surface = !process.spiral_vase_mode && layer_idx + 1 >= total_layers;
-    let is_top_shell = !process.spiral_vase_mode
+    // 4. Solid Top/Bottom shells (including intermediate roofs/decks/bridges) vs Sparse Infill.
+    let is_global_bottom = layer_idx < process.bottom_shell_layers;
+    let is_global_top_surface = !process.spiral_vase_mode && layer_idx + 1 >= total_layers;
+    let is_global_top_shell = !process.spiral_vase_mode
         && process.top_shell_layers > 0
         && layer_idx + process.top_shell_layers >= total_layers;
 
-    if !inner_fill_polys.is_empty() {
+    if !inner_fill_polys.is_empty() && !process.spiral_vase_mode {
         let hole_polys: Vec<&Vec<Pt2>> = contours
             .iter()
-            .filter(|p| signed_area_2d(p) < -0.5)
+            .filter(|p| signed_area_2d(p) < -0.25)
             .collect();
+        let angle_deg = if layer_idx.is_multiple_of(2) {
+            process.infill_direction_deg
+        } else {
+            process.infill_direction_deg + 90.0
+        };
 
-        if is_bottom || is_top_shell {
-            let kind = if is_top_surface {
+        if is_global_bottom || is_global_top_shell {
+            let kind = if is_global_top_surface {
                 FeatureKind::TopSurface
+            } else if layer_idx == 0 {
+                FeatureKind::BottomSurface
             } else {
                 FeatureKind::SolidInfill
             };
-            let lw = if is_top_surface {
+            let lw = if is_global_top_surface {
                 process.top_surface_line_width
             } else {
-                process.infill_line_width
+                process.solid_infill_line_width
             };
-            let angle_deg = if layer_idx % 2 == 0 {
-                process.infill_direction_deg
-            } else {
-                process.infill_direction_deg + 90.0
-            };
-            let spacing = (lw * 1.12).max(0.32);
+            let spacing = rounded_rectangle_extrusion_spacing(lw, lh);
             let lines = hatch_polygons(&inner_fill_polys, &hole_polys, spacing, angle_deg);
             for (a, b) in lines {
                 push_path(&[a, b], false, kind, lw);
             }
-            // Optional top-surface ironing pass
-            if is_top_surface && process.ironing_enabled {
+            if is_global_top_surface && process.ironing_enabled {
                 let iron_spacing = process.ironing_spacing.clamp(0.10, 0.45);
                 let iron_lines = hatch_polygons(
                     &inner_fill_polys,
@@ -785,34 +1482,250 @@ fn slice_single_layer(
                     push_path(&[a, b], false, FeatureKind::TopSurface, iron_lw);
                 }
             }
-        } else if !process.spiral_vase_mode && process.sparse_infill_density > 0.5 {
-            let density = (process.sparse_infill_density / 100.0).clamp(0.02, 1.0);
-            let spacing = (process.infill_line_width / density)
-                .clamp(process.infill_line_width * 1.2, 24.0);
-            let lines = generate_infill(
-                &inner_fill_polys,
-                &hole_polys,
-                process.sparse_infill_pattern,
-                spacing,
-                layer_idx,
-                z,
-                process.infill_direction_deg,
-            );
-            for line in lines {
-                push_path(
-                    &line,
-                    false,
-                    FeatureKind::SparseInfill,
-                    process.infill_line_width,
+        } else {
+            // Intermediate layer: detect exposed TopSurface / BottomSurface / Bridge / SolidInfill
+            // regions by checking against `all_contours[layer_idx ± k]`, and fill remaining interior with sparse infill.
+            let min_top_k = if process.ensure_vertical_shell_thickness {
+                process
+                    .top_shell_layers
+                    .max((process.top_shell_thickness / lh.max(0.05)).ceil() as usize)
+            } else {
+                process.top_shell_layers
+            };
+            let min_bot_k = if process.ensure_vertical_shell_thickness {
+                process
+                    .bottom_shell_layers
+                    .max((process.bottom_shell_thickness / lh.max(0.05)).ceil() as usize)
+            } else {
+                process.bottom_shell_layers
+            };
+            let classify_point = |p: Pt2| -> Option<FeatureKind> {
+                if min_top_k > 0 {
+                    if let Some(next_c) = next_contours {
+                        if !point_in_contours(p, next_c) {
+                            return Some(FeatureKind::TopSurface);
+                        }
+                    }
+                    for k in 2..=min_top_k {
+                        if let Some(up_c) = all_contours.get(layer_idx + k) {
+                            if !point_in_contours(p, up_c) {
+                                return Some(FeatureKind::SolidInfill);
+                            }
+                        }
+                    }
+                }
+                if min_bot_k > 0 {
+                    if let Some(prev_c) = prev_contours {
+                        if !point_in_contours(p, prev_c) {
+                            return Some(FeatureKind::Bridge);
+                        }
+                    }
+                    for k in 2..=min_bot_k {
+                        if let Some(idx_dn) = layer_idx.checked_sub(k) {
+                            if let Some(dn_c) = all_contours.get(idx_dn) {
+                                if !point_in_contours(p, dn_c) {
+                                    return Some(FeatureKind::SolidInfill);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            };
+
+            let solid_lw = process.solid_infill_line_width;
+            let solid_spacing = rounded_rectangle_extrusion_spacing(solid_lw, lh);
+            let bridge_lw = process.bridge_line_width.clamp(0.20, 1.20);
+            let bridge_density = (process.bridge_density_pct / 100.0).clamp(0.25, 1.5);
+            let bridge_spacing = (bridge_extrusion_spacing(bridge_lw) / bridge_density).max(0.25);
+            let bridge_ang = if process.bridge_angle_deg.abs() > 0.1 {
+                process.bridge_angle_deg
+            } else {
+                angle_deg
+            };
+            let candidate_lines =
+                hatch_polygons(&inner_fill_polys, &hole_polys, solid_spacing, angle_deg);
+            let mut has_any_solid = false;
+            let mut has_any_bridge = false;
+
+            // Emit TopSurface / SolidInfill sub-segments (and detect whether Bridge regions exist).
+            for (a, b) in &candidate_lines {
+                let len = a.dist(*b);
+                if len < 0.3 {
+                    continue;
+                }
+                let samples = ((len / 1.5).ceil() as usize).clamp(2, 48);
+                let mut run_kind: Option<FeatureKind> = None;
+                let mut run_start = *a;
+                let mut prev_pt = *a;
+                for s in 0..=samples {
+                    let t = s as f32 / samples as f32;
+                    let pt = Pt2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                    let k = if s < samples {
+                        let t_mid = (s as f32 + 0.5) / samples as f32;
+                        let mid = Pt2::new(a.x + (b.x - a.x) * t_mid, a.y + (b.y - a.y) * t_mid);
+                        classify_point(mid)
+                    } else {
+                        None
+                    };
+                    if k == Some(FeatureKind::Bridge) {
+                        has_any_bridge = true;
+                    }
+                    if k != run_kind {
+                        if let Some(rk) = run_kind {
+                            if rk != FeatureKind::Bridge && run_start.dist(prev_pt) > 0.35 {
+                                let lw = match rk {
+                                    FeatureKind::TopSurface => process.top_surface_line_width,
+                                    _ => solid_lw,
+                                };
+                                push_path(&[run_start, prev_pt], false, rk, lw);
+                                has_any_solid = true;
+                            }
+                        }
+                        run_kind = k;
+                        run_start = pt;
+                    }
+                    prev_pt = pt;
+                }
+            }
+
+            // Emit Bridge regions with dedicated bridge_line_width, bridge_density_pct & bridge_angle_deg.
+            if has_any_bridge {
+                let bridge_lines =
+                    hatch_polygons(&inner_fill_polys, &hole_polys, bridge_spacing, bridge_ang);
+                for (a, b) in &bridge_lines {
+                    let len = a.dist(*b);
+                    if len < 0.3 {
+                        continue;
+                    }
+                    let samples = ((len / 1.5).ceil() as usize).clamp(2, 48);
+                    let mut in_bridge = false;
+                    let mut run_start = *a;
+                    let mut prev_pt = *a;
+                    for s in 0..=samples {
+                        let t = s as f32 / samples as f32;
+                        let pt = Pt2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                        let is_br = if s < samples {
+                            let t_mid = (s as f32 + 0.5) / samples as f32;
+                            let mid =
+                                Pt2::new(a.x + (b.x - a.x) * t_mid, a.y + (b.y - a.y) * t_mid);
+                            classify_point(mid) == Some(FeatureKind::Bridge)
+                        } else {
+                            false
+                        };
+                        if is_br != in_bridge {
+                            if in_bridge && run_start.dist(prev_pt) > 0.35 {
+                                push_path(&[run_start, prev_pt], false, FeatureKind::Bridge, bridge_lw);
+                                has_any_solid = true;
+                            }
+                            in_bridge = is_br;
+                            run_start = pt;
+                        }
+                        prev_pt = pt;
+                    }
+                }
+            }
+
+            // Counterbore hole bridging: bridge across a larger hole when the next layer steps
+            // down into a smaller coaxial hole, preventing mid-air perimeters.
+            if process.counterbore_hole_bridging != CounterboreBridging::None {
+                if let Some(next_c) = next_contours {
+                    let next_holes: Vec<&Vec<Pt2>> = next_c
+                        .iter()
+                        .filter(|p| signed_area_2d(p) < -0.5)
+                        .collect();
+                    for &hole in &hole_polys {
+                        let h_area = signed_area_2d(hole).abs();
+                        if h_area < 2.0 {
+                            continue;
+                        }
+                        let (hx0, hx1, hy0, hy1) = contours_bbox(&[hole.clone()]);
+                        let has_smaller_above = next_holes.iter().any(|nh| {
+                            let na = signed_area_2d(nh).abs();
+                            if na >= h_area * 0.85 {
+                                return false;
+                            }
+                            let (nx0, nx1, ny0, ny1) = contours_bbox(&[(*nh).clone()]);
+                            let ncx = (nx0 + nx1) * 0.5;
+                            let ncy = (ny0 + ny1) * 0.5;
+                            ncx >= hx0 && ncx <= hx1 && ncy >= hy0 && ncy <= hy1
+                        });
+                        if has_smaller_above {
+                            let mut ccw_hole = hole.clone();
+                            ccw_hole.reverse();
+                            let cb_lines = hatch_polygons(
+                                &[ccw_hole],
+                                &[],
+                                bridge_spacing,
+                                bridge_ang,
+                            );
+                            for (a, b) in cb_lines {
+                                push_path(&[a, b], false, FeatureKind::Bridge, bridge_lw);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Emit sparse infill for the interior regions not already covered by solid shells.
+            if process.sparse_infill_density > 0.5 {
+                let density = (process.sparse_infill_density / 100.0).clamp(0.02, 1.0);
+                let spacing = (process.infill_line_width / density)
+                    .clamp(process.infill_line_width * 1.2, 24.0);
+                let lines = generate_infill(
+                    &inner_fill_polys,
+                    &hole_polys,
+                    process.sparse_infill_pattern,
+                    spacing,
+                    layer_idx,
+                    total_layers,
+                    z,
+                    process.infill_direction_deg,
+                    all_contours,
                 );
+                for line in lines {
+                    if !has_any_solid {
+                        push_path(
+                            &line,
+                            false,
+                            FeatureKind::SparseInfill,
+                            process.infill_line_width,
+                        );
+                    } else {
+                        // Clip sparse infill points that fall inside solid shell regions
+                        let mut chain: Vec<Pt2> = Vec::new();
+                        for &pt in &line {
+                            if classify_point(pt).is_none() {
+                                chain.push(pt);
+                            } else if chain.len() >= 2 {
+                                push_path(
+                                    &chain,
+                                    false,
+                                    FeatureKind::SparseInfill,
+                                    process.infill_line_width,
+                                );
+                                chain.clear();
+                            } else {
+                                chain.clear();
+                            }
+                        }
+                        if chain.len() >= 2 {
+                            push_path(
+                                &chain,
+                                false,
+                                FeatureKind::SparseInfill,
+                                process.infill_line_width,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
 
-    // 7. Accurate Support Structures (Tree Auto / Tree Organic / Normal Auto with XY clearance & Interface Roof).
+    // 5. Accurate Support Structures (Tree Auto / Tree Organic / Normal Auto with XY clearance & Interface Roof).
     if process.enable_support {
         let xy_gap = process.support_xy_distance.max(0.20);
-        // Inflate outer contours outward by XY clearance so supports NEVER collide or fuse with model walls!
         let keepout: Vec<Vec<Pt2>> = contours
             .iter()
             .map(|p| {
@@ -830,7 +1743,6 @@ fn slice_single_layer(
 
         match process.support_type {
             SupportType::TreeAuto | SupportType::TreeOrganic => {
-                // Organic tapering hollow tree trunks curving smoothly to each overhang island!
                 let segs_per_ring = 18usize;
                 for br in &support_plan.branches {
                     if z < br.bot_z || z > br.top_z {
@@ -838,16 +1750,14 @@ fn slice_single_layer(
                     }
                     let span = (br.top_z - br.bot_z).max(0.1);
                     let t = ((z - br.bot_z) / span).clamp(0.0, 1.0);
-                    // Smooth Hermite S-curve from trunk base to overhang tip
-                    let s = t * t * (3.0 - 2.0 * t);
-                    let cx = br.base_x + (br.tip_x - br.base_x) * s;
-                    let cy = br.base_y + (br.tip_y - br.base_y) * s;
+                    let (cx, cy) = br.center_at_z(z);
                     let mut radius = br.base_r + (br.tip_r - br.base_r) * t.powf(0.85);
-                    if layer_idx == 0 {
-                        radius += 1.6; // First-layer tree brim ring for rock-solid bed adhesion
+                    if layer_idx == 0 && process.tree_support_auto_brim {
+                        radius += process.tree_support_brim_width.clamp(0.0, 6.0) * 0.5;
                     }
 
-                    let loops = process.support_wall_loops.clamp(1, 3);
+                    let extra_loop = usize::from(process.support_style == SupportStyle::TreeStrong);
+                    let loops = (process.support_wall_loops + extra_loop).clamp(1, 4);
                     for l in 0..loops {
                         let r = (radius - l as f32 * sup_lw).max(0.55);
                         let mut arc_chain: Vec<Pt2> = Vec::with_capacity(segs_per_ring + 1);
@@ -868,8 +1778,25 @@ fn slice_single_layer(
                         }
                     }
 
-                    // Dense easy-peel support interface cap on the top N layers right below overhang
-                    if z >= br.interface_z && process.support_interface_layers > 0 {
+                    // TreeHybrid adds sparse internal cross-ribs in wide trunks for rigidity
+                    if process.support_style == SupportStyle::TreeHybrid && radius > 3.0 {
+                        let r_in = radius * 0.75;
+                        let (a, b) = if layer_idx.is_multiple_of(2) {
+                            (Pt2::new(cx - r_in, cy), Pt2::new(cx + r_in, cy))
+                        } else {
+                            (Pt2::new(cx, cy - r_in), Pt2::new(cx, cy + r_in))
+                        };
+                        if point_clear(a) && point_clear(b) {
+                            push_path(&[a, b], false, FeatureKind::Support, sup_lw);
+                        }
+                    }
+
+                    // Dense easy-peel support interface cap on top N layers and bottom M layers (when landing on model)
+                    let is_top_iface = z >= br.interface_z && process.support_interface_layers > 0;
+                    let is_bot_iface = br.bot_z > lh * 1.5
+                        && z <= br.bot_interface_z
+                        && process.support_interface_bottom_layers > 0;
+                    if is_top_iface || is_bot_iface {
                         let iface_step = process.support_interface_spacing.clamp(0.35, 1.2);
                         let mut dy = -radius * 0.85;
                         let mut flip = false;
@@ -891,11 +1818,16 @@ fn slice_single_layer(
                 }
             }
             SupportType::NormalAuto => {
-                // Exact per-cell Normal supports strictly under actual overhangs (never a giant merged box!)
+                // Exact per-cell Normal supports respecting `support_base_pattern_spacing` & top/bottom interfaces
                 let half = support_plan.cell_size * 0.48;
+                let spacing_ratio = (process.support_base_pattern_spacing.clamp(0.8, 8.0)
+                    / support_plan.cell_size.max(0.5))
+                    .round()
+                    .clamp(1.0, 5.0) as usize;
                 let density_stride = ((100.0 / process.support_density.clamp(5.0, 60.0)) * 0.25)
                     .round()
                     .clamp(1.0, 4.0) as usize;
+                let stride = spacing_ratio.max(density_stride);
 
                 for (ci, cell) in support_plan.cells.iter().enumerate() {
                     if z < cell.bot_z || z > cell.top_z {
@@ -905,11 +1837,15 @@ fn slice_single_layer(
                     if !point_clear(center) {
                         continue;
                     }
-                    let is_iface = z >= cell.interface_z && process.support_interface_layers > 0;
-                    if is_iface {
-                        // Crisp dense interface hatch right under overhang
+                    let is_top_iface =
+                        z >= cell.interface_z && process.support_interface_layers > 0;
+                    let is_bot_iface = cell.bot_z > lh * 1.5
+                        && z <= cell.bot_interface_z
+                        && process.support_interface_bottom_layers > 0;
+                    if is_top_iface || is_bot_iface {
+                        // Crisp dense interface hatch right under overhang or above model floor
                         let step = process.support_interface_spacing.clamp(0.35, 1.0);
-                        let horiz = layer_idx % 2 == 0;
+                        let horiz = layer_idx.is_multiple_of(2);
                         let mut off = -half;
                         while off <= half {
                             let (a, b) = if horiz {
@@ -922,7 +1858,7 @@ fn slice_single_layer(
                             }
                             off += step;
                         }
-                    } else if ci % density_stride == 0 {
+                    } else if ci % stride == 0 {
                         match process.support_pattern {
                             SupportPattern::Rectilinear => {
                                 let a = Pt2::new(cell.x - half, cell.y);
@@ -961,7 +1897,30 @@ fn slice_single_layer(
         }
     }
 
-    // 8. Enforce minimum layer time cooling slowdown.
+    // 6. Extrusion Rate Smoothing (ERS: clamp abrupt volumetric flow jumps in mm^3/s^2).
+    if process.extrusion_rate_smoothing > 0.1 {
+        let max_rate = process.extrusion_rate_smoothing.clamp(5.0, 2000.0);
+        let mut prev_flow: Option<f32> = None;
+        for seg in &mut segments {
+            if seg.kind.is_extrusion() && seg.flow_mm3_s > 0.01 {
+                if let Some(pf) = prev_flow {
+                    let dt = seg.time_s.max(0.002);
+                    let max_allowed = pf + max_rate * dt;
+                    if seg.flow_mm3_s > max_allowed {
+                        let scale = (max_allowed / seg.flow_mm3_s).clamp(0.2, 1.0);
+                        seg.flow_mm3_s *= scale;
+                        seg.speed_mm_s = (seg.speed_mm_s * scale).max(5.0);
+                        seg.time_s /= scale;
+                    }
+                }
+                prev_flow = Some(seg.flow_mm3_s);
+            } else {
+                prev_flow = None;
+            }
+        }
+    }
+
+    // 7. Enforce minimum layer time cooling slowdown.
     let mut layer_time: f32 = segments.iter().map(|s| s.time_s).sum();
     if process.slow_down_for_cooling && layer_time > 0.05 && layer_time < process.min_layer_time_s {
         let factor = (process.min_layer_time_s / layer_time).min(4.0);
@@ -1009,15 +1968,24 @@ fn make_segment(
     let mut speed = match kind {
         FeatureKind::OuterWall => process.outer_wall_speed,
         FeatureKind::InnerWall => process.inner_wall_speed,
+        FeatureKind::OverhangWall => {
+            if process.enable_overhang_speed {
+                process.overhang_speed_25_50.max(10.0)
+            } else {
+                process.outer_wall_speed
+            }
+        }
         FeatureKind::SparseInfill => process.infill_speed,
         FeatureKind::SolidInfill => process.solid_infill_speed,
         FeatureKind::TopSurface => process.top_surface_speed,
+        FeatureKind::BottomSurface => process.solid_infill_speed,
+        FeatureKind::Bridge => process.bridge_speed.min(process.internal_bridge_speed.max(10.0)),
         FeatureKind::SkirtBrim => process.first_layer_speed,
         FeatureKind::Support => process.support_speed,
         FeatureKind::Travel => process.travel_speed,
     };
     if is_first_layer && kind.is_extrusion() {
-        let cap = if kind == FeatureKind::SolidInfill {
+        let cap = if kind == FeatureKind::SolidInfill || kind == FeatureKind::BottomSurface {
             process.first_layer_infill_speed
         } else {
             process.first_layer_speed
@@ -1026,14 +1994,27 @@ fn make_segment(
     }
     speed = speed.min(printer.max_speed_mm_s).max(5.0);
 
+    let is_bridge = kind == FeatureKind::Bridge;
     let (e_delta, flow) = if kind.is_extrusion() && line_w > 0.01 {
-        let bead_area = flow_mm3_per_mm(line_w, lh, false);
+        let bead_area = flow_mm3_per_mm(line_w, lh, is_bridge);
         let max_v = vol_cap.max(1.0) / bead_area;
         if speed > max_v {
             speed = max_v.max(5.0);
         }
         let flow = bead_area * speed;
-        let e = (bead_area * dist / fil_area.max(0.1)) * filament.flow_ratio;
+        let mut flow_mult = if is_bridge {
+            filament.flow_ratio * process.bridge_flow.clamp(0.5, 1.3)
+        } else {
+            filament.flow_ratio
+        };
+        if is_first_layer {
+            flow_mult *= process.first_layer_flow_ratio.clamp(0.5, 1.5);
+        } else if kind == FeatureKind::TopSurface {
+            flow_mult *= process.top_solid_infill_flow_ratio.clamp(0.5, 1.5);
+        } else if kind == FeatureKind::BottomSurface {
+            flow_mult *= process.bottom_solid_infill_flow_ratio.clamp(0.5, 1.5);
+        }
+        let e = (bead_area * dist / fil_area.max(0.1)) * flow_mult;
         (e, flow)
     } else {
         (0.0, 0.0)
@@ -1044,8 +2025,11 @@ fn make_segment(
         process.first_layer_accel
     } else {
         match kind {
-            FeatureKind::OuterWall => process.outer_wall_accel,
+            FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_accel,
             FeatureKind::InnerWall => process.inner_wall_accel,
+            FeatureKind::SparseInfill => process.sparse_infill_accel,
+            FeatureKind::Bridge => process.bridge_accel,
+            FeatureKind::TopSurface => process.top_surface_accel,
             FeatureKind::Travel => process.travel_accel,
             _ => process.normal_accel,
         }
@@ -1066,6 +2050,7 @@ fn make_segment(
         flow_mm3_s: flow,
         e_delta_mm: e_delta,
         time_s,
+        no_retract: false,
     }
 }
 
@@ -1137,13 +2122,19 @@ fn intersect_triangle_z(tri: &Triangle, z: f32) -> Option<(Pt2, Pt2)> {
     }
 }
 
-fn stitch_contours(raw_segs: &[(Pt2, Pt2)]) -> Vec<Vec<Pt2>> {
+/// Two-pass directed contour stitching:
+/// 1. Exact directed vertex matching (`eps_sq = 1e-6`, ~0.001 mm) preserves thin cylinders
+///    like the Benchy chimney without jumping across adjacent inner/outer walls.
+/// 2. Tight fallback (`eps_sq = 4e-4`, 0.02 mm) closes micro-gaps in non-watertight meshes.
+/// Finally applies Douglas-Peucker simplification with `resolution_mm` to keep G-code compact.
+fn stitch_contours(raw_segs: &[(Pt2, Pt2)], resolution_mm: f32) -> Vec<Vec<Pt2>> {
     if raw_segs.is_empty() {
         return Vec::new();
     }
     let mut used = vec![false; raw_segs.len()];
     let mut loops: Vec<Vec<Pt2>> = Vec::new();
-    let eps_sq = 0.04_f32; // 0.2 mm snap tolerance for clean watertight stitching
+    let exact_eps_sq = 1e-5_f32; // ~0.003 mm exact vertex match
+    let loose_eps_sq = 4e-4_f32; // 0.02 mm micro-gap fallback
 
     for start_i in 0..raw_segs.len() {
         if used[start_i] {
@@ -1154,28 +2145,54 @@ fn stitch_contours(raw_segs: &[(Pt2, Pt2)]) -> Vec<Vec<Pt2>> {
 
         loop {
             let tail = *poly.last().unwrap_or(&poly[0]);
-            if poly.len() >= 3 && tail.dist_sq(poly[0]) < eps_sq {
+            if poly.len() >= 3 && tail.dist_sq(poly[0]) < exact_eps_sq {
                 poly.pop();
                 break;
             }
+            // Pass A: exact directed match (tail -> seg.0)
             let mut best: Option<(usize, bool, f32)> = None;
-            for (j, &(a, b)) in raw_segs.iter().enumerate() {
+            for (j, &(a, _b)) in raw_segs.iter().enumerate() {
                 if used[j] {
                     continue;
                 }
                 let d0 = tail.dist_sq(a);
-                if d0 < eps_sq && best.is_none_or(|(_, _, bd)| d0 < bd) {
+                if d0 < exact_eps_sq && best.is_none_or(|(_, _, bd)| d0 < bd) {
                     best = Some((j, false, d0));
                 }
-                let d1 = tail.dist_sq(b);
-                if d1 < eps_sq && best.is_none_or(|(_, _, bd)| d1 < bd) {
-                    best = Some((j, true, d1));
+            }
+            // Pass B: if no exact directed match, check loop closure within loose tolerance
+            if best.is_none() && poly.len() >= 3 && tail.dist_sq(poly[0]) < loose_eps_sq {
+                poly.pop();
+                break;
+            }
+            // Pass C: loose directed match first, then reversed only if nothing directed matched
+            if best.is_none() {
+                for (j, &(a, _b)) in raw_segs.iter().enumerate() {
+                    if used[j] {
+                        continue;
+                    }
+                    let d0 = tail.dist_sq(a);
+                    if d0 < loose_eps_sq && best.is_none_or(|(_, _, bd)| d0 < bd) {
+                        best = Some((j, false, d0));
+                    }
                 }
             }
+            if best.is_none() {
+                for (j, &(_a, b)) in raw_segs.iter().enumerate() {
+                    if used[j] {
+                        continue;
+                    }
+                    let d1 = tail.dist_sq(b);
+                    if d1 < loose_eps_sq && best.is_none_or(|(_, _, bd)| d1 < bd) {
+                        best = Some((j, true, d1));
+                    }
+                }
+            }
+
             if let Some((j, rev, _)) = best {
                 used[j] = true;
                 let next_pt = if rev { raw_segs[j].0 } else { raw_segs[j].1 };
-                if tail.dist_sq(next_pt) > 1e-5 {
+                if tail.dist_sq(next_pt) > 1e-7 {
                     poly.push(next_pt);
                 }
             } else {
@@ -1184,8 +2201,8 @@ fn stitch_contours(raw_segs: &[(Pt2, Pt2)]) -> Vec<Vec<Pt2>> {
         }
 
         if poly.len() >= 3 {
-            let simplified = simplify_collinear(&poly);
-            if simplified.len() >= 3 && signed_area_2d(&simplified).abs() > 0.25 {
+            let simplified = simplify_polygon_dp(&poly, resolution_mm);
+            if simplified.len() >= 3 && signed_area_2d(&simplified).abs() > 0.10 {
                 loops.push(simplified);
             }
         }
@@ -1193,27 +2210,76 @@ fn stitch_contours(raw_segs: &[(Pt2, Pt2)]) -> Vec<Vec<Pt2>> {
     loops
 }
 
-fn simplify_collinear(poly: &[Pt2]) -> Vec<Pt2> {
-    let n = poly.len();
-    if n <= 3 {
-        return poly.to_vec();
+fn point_segment_dist_sq(p: Pt2, a: Pt2, b: Pt2) -> f32 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-10 {
+        return p.dist_sq(a);
     }
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let prev = poly[(i + n - 1) % n];
-        let curr = poly[i];
-        let next = poly[(i + 1) % n];
-        let ax = curr.x - prev.x;
-        let ay = curr.y - prev.y;
-        let bx = next.x - curr.x;
-        let by = next.y - curr.y;
-        let cross = (ax * by - ay * bx).abs();
-        let len_prod = ((ax * ax + ay * ay) * (bx * bx + by * by)).sqrt();
-        if len_prod < 1e-6 || cross / len_prod > 0.008 {
-            out.push(curr);
+    let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj = Pt2::new(a.x + t * abx, a.y + t * aby);
+    p.dist_sq(proj)
+}
+
+fn dp_recurse(pts: &[Pt2], eps_sq: f32, out: &mut Vec<Pt2>) {
+    if pts.len() <= 2 {
+        out.push(pts[0]);
+        return;
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let mut max_d = -1.0_f32;
+    let mut max_i = 0usize;
+    for (i, &p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+        let d = point_segment_dist_sq(p, a, b);
+        if d > max_d {
+            max_d = d;
+            max_i = i;
         }
     }
-    out
+    if max_d > eps_sq {
+        dp_recurse(&pts[..=max_i], eps_sq, out);
+        dp_recurse(&pts[max_i..], eps_sq, out);
+    } else {
+        out.push(a);
+    }
+}
+
+/// Closed-polygon Douglas-Peucker simplification matching OrcaSlicer `resolution_mm`.
+fn simplify_polygon_dp(poly: &[Pt2], tol: f32) -> Vec<Pt2> {
+    let n = poly.len();
+    if n <= 4 || tol <= 1e-5 {
+        return poly.to_vec();
+    }
+    let eps_sq = tol * tol;
+    // Split closed loop at two farthest vertices so DP preserves overall shape cleanly.
+    let mut far_i = 0usize;
+    let mut max_d = -1.0_f32;
+    for (i, &p) in poly.iter().enumerate().skip(1) {
+        let d = poly[0].dist_sq(p);
+        if d > max_d {
+            max_d = d;
+            far_i = i;
+        }
+    }
+    if far_i == 0 {
+        return poly.to_vec();
+    }
+    let mut first_half = Vec::with_capacity(far_i + 1);
+    first_half.extend_from_slice(&poly[..=far_i]);
+    let mut second_half = Vec::with_capacity(n - far_i + 1);
+    second_half.extend_from_slice(&poly[far_i..]);
+    second_half.push(poly[0]);
+
+    let mut out = Vec::with_capacity(n);
+    dp_recurse(&first_half, eps_sq, &mut out);
+    dp_recurse(&second_half, eps_sq, &mut out);
+    if out.len() >= 3 {
+        out
+    } else {
+        poly.to_vec()
+    }
 }
 
 pub fn signed_area_2d(poly: &[Pt2]) -> f32 {
@@ -1312,7 +2378,7 @@ fn point_in_poly(p: Pt2, poly: &[Pt2]) -> bool {
     inside
 }
 
-fn point_in_contours(p: Pt2, contours: &[Vec<Pt2>]) -> bool {
+pub(crate) fn point_in_contours(p: Pt2, contours: &[Vec<Pt2>]) -> bool {
     let mut count = 0usize;
     for poly in contours {
         if point_in_poly(p, poly) {
@@ -1386,17 +2452,105 @@ fn hatch_polygons(
     result
 }
 
-/// Generate sparse infill polylines supporting Gyroid, Grid, Rectilinear, Honeycomb, Triangles, Lines, Cubic.
+/// Generate sparse infill polylines supporting Gyroid, Crosshatch, Grid, Rectilinear, Honeycomb,
+/// Triangles, Lines, Cubic, AdaptiveCubic, Lightning, and Concentric.
+#[allow(clippy::too_many_arguments)]
 fn generate_infill(
     outers: &[Vec<Pt2>],
     holes: &[&Vec<Pt2>],
     pattern: InfillPattern,
     spacing: f32,
     layer_idx: usize,
+    total_layers: usize,
     z: f32,
     direction_deg: f32,
+    all_contours: &[Vec<Vec<Pt2>>],
 ) -> Vec<Vec<Pt2>> {
     match pattern {
+        InfillPattern::Concentric => {
+            let mut out = Vec::new();
+            let step = spacing.max(0.45);
+            for poly in outers {
+                let mut cur = poly.clone();
+                for _ in 0..80 {
+                    let next = offset_polygon(&cur, -step);
+                    if next.len() < 3 || signed_area_2d(&next) < 0.8 {
+                        break;
+                    }
+                    let mut closed = next.clone();
+                    closed.push(next[0]);
+                    out.push(closed);
+                    cur = next;
+                }
+            }
+            out
+        }
+        InfillPattern::AdaptiveCubic => {
+            // Sparser deep inside, progressively denser closer to top shells
+            let progress = (layer_idx as f32 / total_layers.max(1) as f32).clamp(0.0, 1.0);
+            let scale = if progress > 0.75 {
+                1.0
+            } else if progress > 0.45 {
+                1.6
+            } else {
+                2.4
+            };
+            let z_shift = (z * 12.0) % 60.0;
+            let mut out = Vec::new();
+            for &ang in &[z_shift, 60.0 + z_shift, 120.0 + z_shift] {
+                out.extend(
+                    hatch_polygons(outers, holes, spacing * 1.6 * scale, ang)
+                        .into_iter()
+                        .map(|(a, b)| vec![a, b]),
+                );
+            }
+            out
+        }
+        InfillPattern::Lightning => {
+            // Lightweight top-surface support infill: only emits branches inside regions
+            // that have a top surface within the next 18 layers above.
+            let lookahead_max = (layer_idx + 18).min(total_layers.saturating_sub(1));
+            let needs_support_above = |p: Pt2| -> bool {
+                if layer_idx + 18 >= total_layers {
+                    return true;
+                }
+                for check_i in (layer_idx + 2..=lookahead_max).step_by(3) {
+                    if let Some(up_c) = all_contours.get(check_i) {
+                        if !point_in_contours(p, up_c) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            };
+            let ang = if layer_idx.is_multiple_of(2) {
+                direction_deg
+            } else {
+                direction_deg + 90.0
+            };
+            let raw = hatch_polygons(outers, holes, (spacing * 1.25).max(1.2), ang);
+            let mut out = Vec::new();
+            for (a, b) in raw {
+                let mid = Pt2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                if needs_support_above(mid) || needs_support_above(a) || needs_support_above(b) {
+                    out.push(vec![a, b]);
+                }
+            }
+            out
+        }
+        InfillPattern::Crosshatch => {
+            // Alternating diagonal bands switching every 4 layers (OrcaSlicer Crosshatch style)
+            let band = (layer_idx / 4) % 2;
+            let angle = if band == 0 {
+                direction_deg
+            } else {
+                direction_deg + 90.0
+            };
+            hatch_polygons(outers, holes, spacing, angle)
+                .into_iter()
+                .map(|(a, b)| vec![a, b])
+                .collect()
+        }
         InfillPattern::Rectilinear => {
             let angle = if layer_idx % 2 == 0 {
                 direction_deg
@@ -1547,12 +2701,178 @@ fn generate_infill(
 }
 
 /// Generate a full, valid Marlin / Klipper / Bambu G-code document ready for 3D printing.
-/// Rendered PNG thumbnail embedded into exported G-code files for printer screens & web UIs.
+/// Rendered thumbnail embedded into exported G-code files for printer screens & web UIs.
 #[derive(Debug, Clone)]
 pub struct GcodeThumbnail {
     pub width: u32,
     pub height: u32,
     pub png_bytes: Vec<u8>,
+    pub rgba: Vec<u8>,
+}
+
+/// Convert RGBA8 pixel to 16-bit RGB565.
+#[inline]
+fn rgb8_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+#[inline]
+fn rgb565_dist_sq(a: u16, b: u16) -> u32 {
+    let dr = (((a >> 11) & 0x1F) as i32 - ((b >> 11) & 0x1F) as i32) * 8;
+    let dg = (((a >> 5) & 0x3F) as i32 - ((b >> 5) & 0x3F) as i32) * 4;
+    let db = ((a & 0x1F) as i32 - (b & 0x1F) as i32) * 8;
+    (dr * dr + dg * dg + db * db) as u32
+}
+
+/// Encode RGBA8 pixels into the MKS / Artillery / Elegoo / QIDI **ColPic v3** binary format
+/// (32-byte header with magic `0x05DDC33C`, little-endian RGB565 palette, and 5-bit-banked RLE).
+pub fn encode_colpic_v3(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if width == 0 || height == 0 || rgba.len() != pixel_count * 4 {
+        return None;
+    }
+
+    // 1. Convert pixels to RGB565 and build frequency histogram.
+    let mut rgb565 = Vec::with_capacity(pixel_count);
+    let mut freq = std::collections::HashMap::<u16, usize>::new();
+    for px in rgba.chunks_exact(4) {
+        let c = rgb8_to_rgb565(px[0], px[1], px[2]);
+        rgb565.push(c);
+        *freq.entry(c).or_insert(0) += 1;
+    }
+
+    // 2. Build palette (<= 256 colors, sorted by descending frequency so index 0 is background).
+    let mut entries: Vec<(u16, usize)> = freq.into_iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(256);
+    let palette: Vec<u16> = entries.iter().map(|&(c, _)| c).collect();
+
+    let mut lut = std::collections::HashMap::<u16, usize>::with_capacity(palette.len() * 2);
+    for (idx, &c) in palette.iter().enumerate() {
+        lut.insert(c, idx);
+    }
+
+    let mut indices = Vec::with_capacity(pixel_count);
+    for &c in &rgb565 {
+        let idx = if let Some(&i) = lut.get(&c) {
+            i
+        } else {
+            let best = palette
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &pc)| rgb565_dist_sq(c, pc))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            lut.insert(c, best);
+            best
+        };
+        indices.push(idx);
+    }
+
+    // 3. Encode RLE stream with 5-bit palette banks (`0xE0 | bank`).
+    let mut rle = Vec::with_capacity(pixel_count / 2);
+    let mut bank: u8 = 0;
+    let mut i = 0usize;
+    while i < indices.len() {
+        let idx = indices[i];
+        let mut run = 1usize;
+        while i + run < indices.len() && indices[i + run] == idx {
+            run += 1;
+        }
+        let b = (idx >> 5) as u8;
+        let lo = (idx & 0x1F) as u8;
+        if b != bank {
+            rle.push(0xE0 | b);
+            bank = b;
+        }
+        let mut rem = run;
+        while rem > 0 {
+            let chunk = rem.min(255);
+            if chunk <= 6 {
+                rle.push(((chunk as u8) << 5) | lo);
+            } else {
+                rle.push(lo);
+                rle.push(chunk as u8);
+            }
+            rem -= chunk;
+        }
+        i += run;
+    }
+
+    // 4. Assemble 32-byte LE header + palette + RLE, padded to multiple of 3 bytes.
+    let pal_bytes = (palette.len() * 2) as u32;
+    let rle_bytes = rle.len() as u32;
+    let mut bin = Vec::with_capacity(32 + pal_bytes as usize + rle_bytes as usize + 3);
+    for word in [
+        3u32,
+        width,
+        height,
+        0x05DD_C33Cu32,
+        pal_bytes,
+        rle_bytes,
+        0u32,
+        0u32,
+    ] {
+        bin.extend_from_slice(&word.to_le_bytes());
+    }
+    for &c in &palette {
+        bin.extend_from_slice(&c.to_le_bytes());
+    }
+    bin.extend_from_slice(&rle);
+    while !bin.len().is_multiple_of(3) {
+        bin.push(0);
+    }
+    Some(bin)
+}
+
+/// Encode binary ColPic payload using the 6-bit ASCII alphabet (`'0'..='o'` with `'\\'` -> `'~'`).
+pub fn colpic_ascii_encode(input: &[u8]) -> String {
+    let map6 = |v: u8| -> char {
+        let idx = v & 0x3F;
+        if idx == 44 {
+            '~'
+        } else {
+            (b'0' + idx) as char
+        }
+    };
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(map6(b0 >> 2));
+        out.push(map6(((b0 & 0x03) << 4) | (b1 >> 4)));
+        out.push(map6(((b1 & 0x0F) << 2) | (b2 >> 6)));
+        out.push(map6(b2 & 0x3F));
+    }
+    out
+}
+
+/// Write a single ColPic G-code comment block (`;simage:` / `;gimage:` / `;mimage:` + `;;tag:` + `;000...`).
+fn write_colpic_gcode_block(out: &mut String, tag: &str, colpic_bin: &[u8]) {
+    const LINE_CHARS: usize = 1015;
+    let encoded = colpic_ascii_encode(colpic_bin);
+    let bytes = encoded.as_bytes();
+    let total_chunks = bytes.len().div_ceil(LINE_CHARS).max(1);
+    let mut last_line_len = 0usize;
+    for (ci, chunk) in bytes.chunks(LINE_CHARS).enumerate() {
+        let Ok(s) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        if ci + 1 == total_chunks {
+            let line = format!(";;{tag}:{s}");
+            last_line_len = line.len();
+            let _ = writeln!(out, "{line}");
+        } else {
+            let _ = writeln!(out, ";{tag}:{s}");
+        }
+    }
+    let pad_zeros = 1022usize.saturating_sub(last_line_len).max(64);
+    out.push(';');
+    for _ in 0..pad_zeros {
+        out.push('0');
+    }
+    out.push('\n');
 }
 
 /// Encode raw RGBA8 pixels into an in-memory PNG byte buffer.
@@ -1622,6 +2942,72 @@ pub fn generate_full_gcode_with_thumbnails(
     let mut retracted = false;
     let total_layers = slice.layers.len().max(1);
     let mut elapsed_s = 0.0_f32;
+    let mut last_f: Option<i32>;
+    let mut last_accel: Option<i32> = None;
+    let mut last_jerk: Option<i32> = None;
+    let mut last_fan_pwm: Option<u8> = None;
+    let mut e_pos: f64 = 0.0;
+    let z_feed = (printer.max_speed_z * 60.0).clamp(180.0, 3600.0).round() as i32;
+    let retr_feed = (printer.retraction_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
+    let deretr_feed = (printer.deretraction_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
+
+    if printer.use_relative_e {
+        let _ = writeln!(out, "M83 ; Relative extrusion");
+    } else {
+        let _ = writeln!(out, "M82 ; Absolute extrusion");
+        let _ = writeln!(out, "G92 E0");
+    }
+
+    let emit_accel = |out: &mut String, last: &mut Option<i32>, target_accel: f32| {
+        let a = target_accel.min(printer.max_accel_mm_s2).max(200.0).round() as i32;
+        if *last == Some(a) {
+            return;
+        }
+        *last = Some(a);
+        match printer.gcode_flavor {
+            GcodeFlavor::Klipper => {
+                if process.accel_to_decel_enable {
+                    let atd = ((a as f32) * (process.accel_to_decel_factor / 100.0).clamp(0.1, 1.0))
+                        .round() as i32;
+                    let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={a} ACCEL_TO_DECEL={atd}");
+                } else {
+                    let _ = writeln!(out, "SET_VELOCITY_LIMIT ACCEL={a}");
+                }
+            }
+            GcodeFlavor::Bambu => {
+                let _ = writeln!(out, "M204 S{a}");
+            }
+            GcodeFlavor::Marlin => {
+                let _ = writeln!(out, "M204 P{a}");
+            }
+        }
+    };
+
+    let emit_jerk = |out: &mut String, last: &mut Option<i32>, target_jerk: f32| {
+        let j = target_jerk.min(printer.max_jerk_xy).clamp(1.0, 30.0).round() as i32;
+        if *last == Some(j) {
+            return;
+        }
+        *last = Some(j);
+        match printer.gcode_flavor {
+            GcodeFlavor::Klipper => {
+                let _ = writeln!(out, "SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY={j}");
+            }
+            GcodeFlavor::Marlin => {
+                let _ = writeln!(out, "M205 X{j} Y{j}");
+            }
+            GcodeFlavor::Bambu => {}
+        }
+    };
+
+    let emit_fan = |out: &mut String, last: &mut Option<u8>, pct: f32| {
+        let pwm = ((pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        if *last == Some(pwm) {
+            return;
+        }
+        *last = Some(pwm);
+        let _ = writeln!(out, "M106 S{pwm}");
+    };
 
     for layer in &slice.layers {
         if !printer.before_layer_change_gcode.trim().is_empty() {
@@ -1656,8 +3042,17 @@ pub fn generate_full_gcode_with_thumbnails(
         }
         let pct = ((layer.index * 100) / total_layers).min(99);
         let rem_min = ((slice.total_time_s - elapsed_s).max(0.0) / 60.0).ceil() as u32;
-        if layer.index == 0 || layer.index % 5 == 0 {
+        if !printer.disable_m73 && (layer.index == 0 || layer.index % 5 == 0) {
             let _ = writeln!(out, "M73 P{pct} R{rem_min}");
+        }
+        if !printer.timelapse_gcode.trim().is_empty() {
+            let tl = expand_gcode_template(
+                &printer.timelapse_gcode,
+                printer,
+                filament,
+                Some((layer.index, layer.z)),
+            );
+            let _ = writeln!(out, "{tl}");
         }
         elapsed_s += layer.layer_time_s;
         if let Some(note) = &layer.custom_gcode_note {
@@ -1669,55 +3064,191 @@ pub fn generate_full_gcode_with_thumbnails(
         if layer.index == 1 && (filament.first_layer_bed_temp - filament.bed_temp).abs() > 0.5 {
             let _ = writeln!(out, "M140 S{:.0} ; Other layers bed temp", filament.bed_temp);
         }
-        if layer.index == process.disable_fan_first_layers {
-            let fan_pct = filament.fan_percent.min(process.max_fan_speed_pct);
-            let pwm = ((fan_pct / 100.0) * 255.0).round() as u8;
-            let _ = writeln!(out, "M106 S{pwm} ; Enable part cooling fan");
+        if layer.index == process.disable_fan_first_layers
+            && printer.has_auxiliary_fan
+            && process.aux_part_fan_pct > 0.5
+        {
+            let aux_pwm = ((process.aux_part_fan_pct.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+            let _ = writeln!(out, "M106 P2 S{aux_pwm} ; Auxiliary part cooling fan");
         }
-        let _ = writeln!(
-            out,
-            "G1 Z{:.3} F{:.0}",
-            layer.z,
-            (printer.max_speed_mm_s * 60.0).min(12000.0)
-        );
+
+        // Dynamic layer cooling fan ramp (disable first N layers, ramp to full_fan_speed_at_layer)
+        let base_fan_pct = if layer.index < process.disable_fan_first_layers {
+            0.0
+        } else {
+            let target = filament.fan_percent.min(process.max_fan_speed_pct);
+            let ramp_span = process
+                .full_fan_speed_at_layer
+                .saturating_sub(process.disable_fan_first_layers);
+            if ramp_span == 0 {
+                target
+            } else {
+                let step = (layer.index - process.disable_fan_first_layers + 1).min(ramp_span);
+                let frac = step as f32 / ramp_span as f32;
+                let min_f = process.min_fan_speed_pct.min(target);
+                min_f + (target - min_f) * frac
+            }
+        };
+        emit_fan(&mut out, &mut last_fan_pwm, base_fan_pct);
+
+        // Retract on layer change if configured and not already retracted
+        if layer.index > 0
+            && printer.retract_on_layer_change
+            && !retracted
+            && printer.retraction_length > 0.01
+        {
+            if printer.use_firmware_retraction {
+                let _ = writeln!(out, "G10");
+            } else if printer.use_relative_e {
+                let _ = writeln!(out, "G1 E-{:.4} F{retr_feed}", printer.retraction_length);
+            } else {
+                e_pos -= printer.retraction_length as f64;
+                let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed}");
+            }
+            retracted = true;
+        }
+
+        if !printer.use_relative_e && !retracted && e_pos.abs() > 1e-4 {
+            let _ = writeln!(out, "G92 E0");
+            e_pos = 0.0;
+        }
+
+        let z_out = (layer.z + printer.z_offset).max(0.02);
+        let allow_zhop = printer.z_hop > 0.01 && layer.z >= printer.retract_lift_above;
+        let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
+        last_f = Some(z_feed);
 
         let mut last_kind: Option<FeatureKind> = None;
         for seg in &layer.segments {
             if last_kind != Some(seg.kind) {
                 let _ = writeln!(out, ";TYPE:{}", seg.kind.gcode_type());
                 last_kind = Some(seg.kind);
+
+                // Per-feature acceleration & jerk (OrcaSlicer parity)
+                let feat_accel = if layer.index == 0 {
+                    process.first_layer_accel
+                } else {
+                    match seg.kind {
+                        FeatureKind::OuterWall | FeatureKind::OverhangWall => {
+                            process.outer_wall_accel
+                        }
+                        FeatureKind::InnerWall => process.inner_wall_accel,
+                        FeatureKind::SparseInfill => process.sparse_infill_accel,
+                        FeatureKind::Bridge => process.bridge_accel,
+                        FeatureKind::TopSurface => process.top_surface_accel,
+                        FeatureKind::Travel => process.travel_accel,
+                        _ => process.normal_accel,
+                    }
+                };
+                emit_accel(&mut out, &mut last_accel, feat_accel);
+
+                let feat_jerk = match seg.kind {
+                    FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_jerk,
+                    FeatureKind::InnerWall => process.inner_wall_jerk,
+                    FeatureKind::SparseInfill | FeatureKind::SolidInfill => process.infill_jerk,
+                    FeatureKind::TopSurface => process.top_surface_jerk,
+                    FeatureKind::Travel => process.travel_jerk,
+                    _ => process.xy_jerk,
+                };
+                emit_jerk(&mut out, &mut last_jerk, feat_jerk);
+
+                // Dynamic overhang/bridge cooling fan boost
+                if layer.index >= process.disable_fan_first_layers {
+                    if matches!(seg.kind, FeatureKind::OverhangWall | FeatureKind::Bridge) {
+                        emit_fan(
+                            &mut out,
+                            &mut last_fan_pwm,
+                            process.overhang_fan_pct.max(base_fan_pct),
+                        );
+                    } else {
+                        emit_fan(&mut out, &mut last_fan_pwm, base_fan_pct);
+                    }
+                }
             }
+
             let x = seg.to.x + ox;
             let y = seg.to.y + oy;
-            let f = seg.speed_mm_s * 60.0;
+            let f = (seg.speed_mm_s * 60.0).round() as i32;
             if seg.kind == FeatureKind::Travel {
-                if !retracted && printer.retraction_length > 0.01 {
-                    let _ = writeln!(
-                        out,
-                        "G1 E-{:.4} F{:.0}",
-                        printer.retraction_length,
-                        printer.retraction_speed * 60.0
-                    );
-                    if printer.z_hop > 0.01 {
-                        let _ = writeln!(out, "G1 Z{:.3} F6000", layer.z + printer.z_hop);
+                let travel_dist = seg.from.dist(seg.to);
+                let should_retract = !retracted
+                    && !seg.no_retract
+                    && printer.retraction_length > 0.01
+                    && travel_dist >= printer.min_travel_before_retract.max(0.5);
+                if should_retract {
+                    if printer.wipe_while_retracting && printer.wipe_distance > 0.1 && travel_dist > 0.5 {
+                        let w = printer.wipe_distance.min(travel_dist * 0.4);
+                        let dx = (seg.to.x - seg.from.x) / travel_dist;
+                        let dy = (seg.to.y - seg.from.y) / travel_dist;
+                        let wx = seg.from.x + ox + dx * w;
+                        let wy = seg.from.y + oy + dy * w;
+                        if printer.use_firmware_retraction {
+                            let _ = writeln!(out, "G10");
+                            let _ = writeln!(out, "G1 X{wx:.3} Y{wy:.3} F{retr_feed}");
+                        } else if printer.use_relative_e {
+                            let _ = writeln!(
+                                out,
+                                "G1 X{wx:.3} Y{wy:.3} E-{:.4} F{retr_feed}",
+                                printer.retraction_length
+                            );
+                        } else {
+                            e_pos -= printer.retraction_length as f64;
+                            let _ = writeln!(out, "G1 X{wx:.3} Y{wy:.3} E{e_pos:.5} F{retr_feed}");
+                        }
+                        last_f = Some(retr_feed);
+                    } else if printer.use_firmware_retraction {
+                        let _ = writeln!(out, "G10");
+                    } else if printer.use_relative_e {
+                        let _ = writeln!(out, "G1 E-{:.4} F{retr_feed}", printer.retraction_length);
+                        last_f = Some(retr_feed);
+                    } else {
+                        e_pos -= printer.retraction_length as f64;
+                        let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed}");
+                        last_f = Some(retr_feed);
+                    }
+                    if allow_zhop {
+                        let _ = writeln!(out, "G1 Z{:.3} F{z_feed}", z_out + printer.z_hop);
+                        last_f = Some(z_feed);
                     }
                     retracted = true;
                 }
-                let _ = writeln!(out, "G0 X{x:.3} Y{y:.3} F{f:.0}");
+                if last_f == Some(f) {
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3}");
+                } else {
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} F{f}");
+                    last_f = Some(f);
+                }
             } else {
                 if retracted {
-                    if printer.z_hop > 0.01 {
-                        let _ = writeln!(out, "G1 Z{:.3} F6000", layer.z);
+                    if allow_zhop {
+                        let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
+                        last_f = Some(z_feed);
                     }
-                    let _ = writeln!(
-                        out,
-                        "G1 E{:.4} F{:.0}",
-                        printer.retraction_length,
-                        printer.deretraction_speed * 60.0
-                    );
+                    let deretr_len = (printer.retraction_length + printer.retract_restart_extra).max(0.0);
+                    if printer.use_firmware_retraction {
+                        let _ = writeln!(out, "G11");
+                    } else if printer.use_relative_e {
+                        let _ = writeln!(out, "G1 E{deretr_len:.4} F{deretr_feed}");
+                        last_f = Some(deretr_feed);
+                    } else {
+                        e_pos += deretr_len as f64;
+                        let _ = writeln!(out, "G1 E{e_pos:.5} F{deretr_feed}");
+                        last_f = Some(deretr_feed);
+                    }
                     retracted = false;
                 }
-                let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{:.5} F{f:.0}", seg.e_delta_mm);
+                let e_val = if printer.use_relative_e {
+                    seg.e_delta_mm as f64
+                } else {
+                    e_pos += seg.e_delta_mm as f64;
+                    e_pos
+                };
+                if last_f == Some(f) {
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5}");
+                } else {
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5} F{f}");
+                    last_f = Some(f);
+                }
             }
         }
     }
@@ -1726,6 +3257,36 @@ pub fn generate_full_gcode_with_thumbnails(
     let _ = writeln!(out, ";END_GCODE");
     let end_gcode = expand_gcode_template(&printer.machine_end_gcode, printer, filament, None);
     let _ = writeln!(out, "{end_gcode}");
+
+    // OrcaSlicer-compatible CONFIG_BLOCK summary for traceability
+    let _ = writeln!(out, "; CONFIG_BLOCK_START");
+    let _ = writeln!(out, "; printer_model = {} {}", printer.vendor, printer.name);
+    let _ = writeln!(out, "; gcode_flavor = {}", printer.gcode_flavor.header_id());
+    let _ = writeln!(out, "; layer_height = {:.3}", process.layer_height);
+    let _ = writeln!(out, "; first_layer_height = {:.3}", process.first_layer_height);
+    let _ = writeln!(out, "; wall_loops = {}", process.wall_loops);
+    let _ = writeln!(out, "; top_shell_layers = {}", process.top_shell_layers);
+    let _ = writeln!(out, "; bottom_shell_layers = {}", process.bottom_shell_layers);
+    let _ = writeln!(out, "; sparse_infill_density = {:.0}%", process.sparse_infill_density);
+    let _ = writeln!(out, "; sparse_infill_pattern = {}", process.sparse_infill_pattern.label());
+    let _ = writeln!(out, "; enable_support = {}", usize::from(process.enable_support));
+    let _ = writeln!(out, "; support_type = {}", process.support_type.label());
+    let _ = writeln!(out, "; support_threshold_angle = {:.0}", process.overhang_threshold_deg);
+    let _ = writeln!(out, "; support_critical_regions_only = {}", usize::from(process.support_critical_regions_only));
+    let _ = writeln!(out, "; dont_support_bridges = {}", usize::from(process.dont_support_bridges));
+    let _ = writeln!(out, "; resolution = {:.4}", process.resolution_mm);
+    let _ = writeln!(out, "; seam_gap = {:.0}%", process.seam_gap_pct);
+    let _ = writeln!(out, "; staggered_inner_seams = {}", usize::from(process.staggered_inner_seams));
+    let _ = writeln!(out, "; reduce_crossing_wall = {}", usize::from(process.avoid_crossing_wall));
+    let _ = writeln!(out, "; reduce_infill_retraction = {}", usize::from(process.reduce_infill_retraction));
+    let _ = writeln!(out, "; ensure_vertical_shell_thickness = {}", usize::from(process.ensure_vertical_shell_thickness));
+    let _ = writeln!(out, "; bridge_line_width = {:.2}", process.bridge_line_width);
+    let _ = writeln!(out, "; bridge_density = {:.0}%", process.bridge_density_pct);
+    let _ = writeln!(out, "; retraction_length = {:.2}", printer.retraction_length);
+    let _ = writeln!(out, "; z_hop = {:.2}", printer.z_hop);
+    let _ = writeln!(out, "; use_relative_e_distances = {}", usize::from(printer.use_relative_e));
+    let _ = writeln!(out, "; thumbnails = {}", printer.thumbnail_summary());
+    let _ = writeln!(out, "; CONFIG_BLOCK_END");
     out
 }
 
@@ -1789,6 +3350,27 @@ fn write_gcode_header(
     process: &ProcessProfile,
     thumbnails: &[GcodeThumbnail],
 ) {
+    // MKS / Artillery / Elegoo / QIDI TFT firmwares scan the very start of the G-code file
+    // for ColPic blocks (`;simage:`, `;gimage:`, `;mimage:`).
+    if printer.emit_thumbnails
+        && matches!(
+            printer.thumbnail_format,
+            ThumbnailFormat::ColPic | ThumbnailFormat::ColPicAndPng
+        )
+        && !thumbnails.is_empty()
+    {
+        let tags: &[&str] = match thumbnails.len() {
+            1 => &["gimage"],
+            2 => &["simage", "gimage"],
+            _ => &["simage", "gimage", "mimage"],
+        };
+        for (idx, thumb) in thumbnails.iter().take(tags.len()).enumerate() {
+            if let Some(colpic_bin) = encode_colpic_v3(thumb.width, thumb.height, &thumb.rgba) {
+                write_colpic_gcode_block(out, tags[idx], &colpic_bin);
+            }
+        }
+    }
+
     let _ = writeln!(out, "; HEADER_BLOCK_START");
     let _ = writeln!(out, "; generated by FerriSlicer 0.0.1 (Rust Parallel Engine)");
     let _ = writeln!(out, "; gcode_flavor = {}", printer.gcode_flavor.header_id());
@@ -1812,8 +3394,14 @@ fn write_gcode_header(
     let _ = writeln!(out, "; filament used [g] = {:.2}", slice.total_filament_g);
     let _ = writeln!(out, "; HEADER_BLOCK_END");
 
-    // Embed PNG Base64 thumbnails matching the printer's native display/web UI specification
-    if printer.emit_thumbnails && !thumbnails.is_empty() {
+    // Embed PNG Base64 thumbnails when printer uses PNG or ColPic+PNG
+    if printer.emit_thumbnails
+        && matches!(
+            printer.thumbnail_format,
+            ThumbnailFormat::Png | ThumbnailFormat::ColPicAndPng
+        )
+        && !thumbnails.is_empty()
+    {
         let _ = writeln!(out, "; THUMBNAIL_BLOCK_START");
         for thumb in thumbnails {
             let b64 = base64_encode(&thumb.png_bytes);
@@ -1839,7 +3427,22 @@ fn write_gcode_header(
     let start_gcode = expand_gcode_template(&printer.machine_start_gcode, printer, filament, None);
     let _ = writeln!(out, "{start_gcode}");
 
-    // Best-supported firmware dialect commands for acceleration, pressure advance & object exclusion
+    // Active heated chamber & adaptive bed mesh commands
+    if printer.support_chamber_temp_control && printer.chamber_temp > 10.0 {
+        let _ = writeln!(
+            out,
+            "M141 S{:.0} ; Set active chamber temperature",
+            printer.chamber_temp
+        );
+    }
+    if printer.adaptive_bed_mesh
+        && printer.gcode_flavor == GcodeFlavor::Klipper
+        && !start_gcode.contains("BED_MESH_CALIBRATE")
+    {
+        let _ = writeln!(out, "BED_MESH_CALIBRATE ADAPTIVE=1 ; Klipper adaptive mesh");
+    }
+
+    // Best-supported firmware dialect commands for acceleration, limits, pressure advance & object exclusion
     let accel = process.normal_accel.min(printer.max_accel_mm_s2);
     let travel_accel = process.travel_accel.min(printer.max_accel_mm_s2);
     match printer.gcode_flavor {
@@ -1871,6 +3474,24 @@ fn write_gcode_header(
             }
         }
         GcodeFlavor::Marlin => {
+            if printer.emit_machine_limits_to_gcode {
+                let _ = writeln!(
+                    out,
+                    "M201 X{:.0} Y{:.0} Z{:.0} E{:.0} ; Max accelerations",
+                    printer.max_accel_mm_s2,
+                    printer.max_accel_mm_s2,
+                    printer.max_accel_z,
+                    printer.max_accel_e
+                );
+                let _ = writeln!(
+                    out,
+                    "M203 X{:.0} Y{:.0} Z{:.0} E{:.0} ; Max feedrates",
+                    printer.max_speed_mm_s,
+                    printer.max_speed_mm_s,
+                    printer.max_speed_z,
+                    printer.max_speed_e
+                );
+            }
             let _ = writeln!(
                 out,
                 "M204 P{:.0} T{:.0} ; Marlin print/travel acceleration",
@@ -1970,6 +3591,7 @@ mod tests {
             width: 16,
             height: 16,
             png_bytes,
+            rgba,
         };
         let gcode_with_thumb =
             generate_full_gcode_with_thumbnails(&res, &printer, &filament, &process, &[thumb]);
@@ -1995,5 +3617,446 @@ mod tests {
         assert!((spacing - 0.377_079_64).abs() < 1e-5, "got {spacing}");
         // Slic3r::Flow::bridge_extrusion_spacing (0x238ca80): 0.40 + 0.05 = 0.45
         assert!((bridge_extrusion_spacing(0.40) - 0.45).abs() < 1e-5);
+    }
+
+    #[test]
+    fn layer_z_is_nozzle_top_height_and_z_feed_respects_max_speed_z() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(10.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [79, 156, 249],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro")
+            .expect("Sidewinder X3 Pro exists");
+        assert_eq!(printer.thumbnail_format, ThumbnailFormat::ColPic);
+        assert_eq!(
+            printer.best_thumbnail_sizes(),
+            &[(85, 85), (230, 230), (170, 170)]
+        );
+        assert!(!printer.use_relative_e);
+
+        let filament = FilamentProfile::presets().remove(0);
+        let mut process = ProcessProfile::presets().remove(2);
+        process.first_layer_height = 0.25;
+        process.layer_height = 0.20;
+
+        let res = slice_plate(&[obj], &printer, &filament, &process, &CalibrationHook::None);
+        assert!((res.layers[0].z - 0.25).abs() < 1e-4, "layer 0 z = {}", res.layers[0].z);
+        assert!((res.layers[1].z - 0.45).abs() < 1e-4, "layer 1 z = {}", res.layers[1].z);
+
+        let gcode = generate_full_gcode(&res, &printer, &filament, &process);
+        assert!(gcode.contains(";Z:0.250"));
+        assert!(gcode.contains("G1 Z0.250 F720"));
+        assert!(!gcode.contains("Z0.125"));
+        assert!(gcode.contains("M82 ; Absolute extrusion"));
+        assert!(gcode.contains("M204 P"));
+        assert!(gcode.contains("; CONFIG_BLOCK_START"));
+        assert!(gcode.contains("; CONFIG_BLOCK_END"));
+    }
+
+    #[test]
+    fn benchmark_boat_has_continuous_chimney_and_intermediate_top_surfaces() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Boat".to_string(),
+            mesh: crate::mesh::make_benchmark_boat(),
+            transform: Transform::default(),
+            visible: true,
+            color: [249, 115, 22],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro")
+            .expect("Sidewinder X3 Pro exists");
+        let filament = FilamentProfile::presets().remove(0);
+        let process = ProcessProfile::presets().remove(2); // 0.20mm Standard
+
+        let res = slice_plate(&[obj], &printer, &filament, &process, &CalibrationHook::None);
+        assert!(res.layers.len() > 100);
+        // Every layer from base to top of chimney must contain extrusion segments (no missing chimney!)
+        let empty_layers: Vec<usize> = res
+            .layers
+            .iter()
+            .filter(|l| l.segments.iter().all(|s| !s.kind.is_extrusion()))
+            .map(|l| l.index)
+            .collect();
+        assert!(
+            empty_layers.is_empty(),
+            "Found empty layers in boat slice: {empty_layers:?}"
+        );
+        // Intermediate top surfaces (deck / cabin roof) must be detected, not only the very top layer
+        let top_layers = res
+            .layers
+            .iter()
+            .filter(|l| l.segments.iter().any(|s| s.kind == FeatureKind::TopSurface))
+            .count();
+        assert!(
+            top_layers >= 3,
+            "Expected multiple intermediate TopSurface layers, got {top_layers}"
+        );
+    }
+
+    #[test]
+    fn overhang_angle_convention_matches_orcaslicer() {
+        use crate::mesh::Vec3;
+        // Horizontal downward-facing ceiling (0 deg from horizontal): must be overhang at 30 deg
+        let ceiling = Triangle::new(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 10.0, 10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+        );
+        assert!(ceiling.normal.z < -0.99);
+        assert!(ceiling.is_overhang(30.0));
+
+        // 45 deg downward slope (45 deg from horizontal): printable without support at 30 deg threshold
+        let slope45 = Triangle::new(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 10.0, 10.0),
+            Vec3::new(10.0, 0.0, 20.0),
+        );
+        assert!(slope45.normal.z < -0.65 && slope45.normal.z > -0.75);
+        assert!(!slope45.is_overhang(30.0));
+        assert!(slope45.is_overhang(50.0));
+    }
+
+    #[test]
+    fn colpic_v3_roundtrip_and_gcode_framing_matches_artillery_x3() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Boat".to_string(),
+            mesh: crate::mesh::make_benchmark_boat(),
+            transform: Transform::default(),
+            visible: true,
+            color: [249, 115, 22],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro")
+            .expect("Sidewinder X3 Pro exists");
+        let filament = FilamentProfile::presets().remove(0);
+        let process = ProcessProfile::presets().remove(2);
+
+        let objects = [obj];
+        let res = slice_plate(&objects, &printer, &filament, &process, &CalibrationHook::None);
+        let thumbs = crate::viewport::render_plate_gcode_thumbnails(&objects, &printer);
+        assert_eq!(thumbs.len(), 3);
+
+        // Verify ColPic v3 header & exact pixel-count RLE decode for all 3 sizes
+        for t in &thumbs {
+            let bin = encode_colpic_v3(t.width, t.height, &t.rgba).expect("valid colpic");
+            let ver = u32::from_le_bytes(bin[0..4].try_into().unwrap());
+            let w = u32::from_le_bytes(bin[4..8].try_into().unwrap());
+            let h = u32::from_le_bytes(bin[8..12].try_into().unwrap());
+            let magic = u32::from_le_bytes(bin[12..16].try_into().unwrap());
+            let pal_bytes = u32::from_le_bytes(bin[16..20].try_into().unwrap()) as usize;
+            let rle_bytes = u32::from_le_bytes(bin[20..24].try_into().unwrap()) as usize;
+            assert_eq!(ver, 3);
+            assert_eq!((w, h), (t.width, t.height));
+            assert_eq!(magic, 0x05DD_C33C);
+
+            let rle = &bin[32 + pal_bytes..32 + pal_bytes + rle_bytes];
+            let mut i = 0usize;
+            let mut decoded_pixels = 0usize;
+            let mut bank = 0usize;
+            let pal_len = pal_bytes / 2;
+            while i < rle.len() {
+                let b = rle[i];
+                i += 1;
+                let op = b >> 5;
+                if op == 7 {
+                    bank = (b & 0x1F) as usize;
+                } else if op == 0 {
+                    let idx = (bank << 5) | ((b & 0x1F) as usize);
+                    assert!(idx < pal_len);
+                    decoded_pixels += rle[i] as usize;
+                    i += 1;
+                } else {
+                    let idx = (bank << 5) | ((b & 0x1F) as usize);
+                    assert!(idx < pal_len);
+                    decoded_pixels += op as usize;
+                }
+            }
+            assert_eq!(decoded_pixels, (w * h) as usize);
+        }
+
+        let gcode = generate_full_gcode_with_thumbnails(&res, &printer, &filament, &process, &thumbs);
+        assert!(gcode.starts_with(";simage:"));
+        assert!(gcode.contains("\n;;simage:"));
+        assert!(gcode.contains("\n;gimage:"));
+        assert!(gcode.contains("\n;;gimage:"));
+        assert!(gcode.contains("\n;mimage:"));
+        assert!(gcode.contains("\n;;mimage:"));
+        // Artillery X3 Pro uses ColPic-only by default, so no redundant PNG thumbnail block
+        assert!(!gcode.contains("; thumbnail begin"));
+    }
+
+    #[test]
+    fn bloque_a_quality_features_affect_toolpaths_and_gcode() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(20.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::presets().remove(0);
+        let filament = FilamentProfile::presets().remove(0);
+
+        // 1. BrimEars generates mouse-ear SkirtBrim segments on the 4 sharp corners of the cube
+        let mut p_ears = ProcessProfile::presets().remove(2);
+        p_ears.adhesion = AdhesionType::BrimEars;
+        p_ears.brim_width = 5.0;
+        p_ears.staggered_inner_seams = true;
+        p_ears.seam_gap_pct = 15.0;
+        p_ears.avoid_crossing_wall = true;
+        p_ears.reduce_infill_retraction = true;
+        let res_ears = slice_plate(&[obj.clone()], &printer, &filament, &p_ears, &CalibrationHook::None);
+        let ear_segs = res_ears.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == FeatureKind::SkirtBrim)
+            .count();
+        assert!(ear_segs >= 20, "Expected mouse-ear brim segments, got {ear_segs}");
+
+        // 2. reduce_infill_retraction marks interior infill travels with no_retract = true
+        let no_retract_count = res_ears
+            .layers
+            .iter()
+            .flat_map(|l| l.segments.iter())
+            .filter(|s| s.kind == FeatureKind::Travel && s.no_retract)
+            .count();
+        assert!(no_retract_count > 0, "Expected suppressed infill retractions");
+
+        // 3. first_layer_flow_ratio scales layer 0 extrusion proportionally
+        let mut p_flow = p_ears.clone();
+        p_flow.first_layer_flow_ratio = 1.20;
+        let res_flow = slice_plate(&[obj], &printer, &filament, &p_flow, &CalibrationHook::None);
+        assert!(
+            res_flow.layers[0].filament_mm > res_ears.layers[0].filament_mm * 1.15,
+            "Expected first_layer_flow_ratio to boost layer 0 extrusion"
+        );
+    }
+
+    #[test]
+    fn bloque_b_modern_infills_and_support_styles_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(24.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::presets().remove(0);
+        let filament = FilamentProfile::presets().remove(0);
+
+        // 1. Concentric, AdaptiveCubic, and Lightning all generate valid SparseInfill
+        let mut p_grid = ProcessProfile::presets().remove(2);
+        p_grid.enable_support = false;
+        p_grid.sparse_infill_pattern = InfillPattern::Grid;
+        let res_grid = slice_plate(&[obj.clone()], &printer, &filament, &p_grid, &CalibrationHook::None);
+
+        for pat in [
+            InfillPattern::Concentric,
+            InfillPattern::AdaptiveCubic,
+            InfillPattern::Lightning,
+        ] {
+            let mut p = p_grid.clone();
+            p.sparse_infill_pattern = pat;
+            let r = slice_plate(&[obj.clone()], &printer, &filament, &p, &CalibrationHook::None);
+            let sparse_segs = r.feature_stats[FeatureKind::SparseInfill.index()].segment_count;
+            assert!(
+                sparse_segs > 0,
+                "Expected non-zero SparseInfill segments for {:?}",
+                pat
+            );
+            if pat == InfillPattern::Lightning {
+                // Lightning leaves deep lower interior hollow -> less infill filament than Grid
+                assert!(
+                    r.feature_stats[FeatureKind::SparseInfill.index()].filament_mm
+                        < res_grid.feature_stats[FeatureKind::SparseInfill.index()].filament_mm,
+                    "Expected Lightning infill to use less filament than Grid"
+                );
+            }
+        }
+
+        // 2. SupportStyle TreeStrong vs TreeSlim on overhang test
+        let oh = SceneObject {
+            id: 2,
+            name: "Overhang".to_string(),
+            mesh: crate::mesh::make_overhang_test(),
+            transform: Transform::default(),
+            visible: true,
+            color: [16, 185, 129],
+            filament_slot: 0,
+        };
+        let mut p_slim = ProcessProfile::presets().remove(2);
+        p_slim.enable_support = true;
+        p_slim.support_type = SupportType::TreeAuto;
+        p_slim.support_style = SupportStyle::TreeSlim;
+        let r_slim = slice_plate(&[oh.clone()], &printer, &filament, &p_slim, &CalibrationHook::None);
+
+        let mut p_strong = p_slim.clone();
+        p_strong.support_style = SupportStyle::TreeStrong;
+        let r_strong = slice_plate(&[oh], &printer, &filament, &p_strong, &CalibrationHook::None);
+
+        assert!(
+            r_strong.feature_stats[FeatureKind::Support.index()].filament_mm
+                >= r_slim.feature_stats[FeatureKind::Support.index()].filament_mm
+        );
+    }
+
+    #[test]
+    fn bloque_c_dynamics_jerk_ers_and_small_perimeters_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "SmallCylinder".to_string(),
+            mesh: crate::mesh::make_cylinder_part(2.0, 6.0), // perimeter ~12.5mm
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let filament = FilamentProfile::presets().remove(0);
+
+        // 1. Marlin emits M205 X/Y per-feature jerk
+        let marlin = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        let mut p = ProcessProfile::presets().remove(2);
+        p.enable_support = false;
+        p.outer_wall_jerk = 6.0;
+        p.travel_jerk = 12.0;
+        p.extrusion_rate_smoothing = 50.0;
+        p.small_perimeter_threshold = 15.0;
+        p.small_perimeter_speed_pct = 40.0;
+
+        let res_m = slice_plate(&[obj.clone()], &marlin, &filament, &p, &CalibrationHook::None);
+        let gcode_m = generate_full_gcode(&res_m, &marlin, &filament, &p);
+        assert!(gcode_m.contains("M205 X"), "Expected Marlin M205 jerk commands");
+
+        // 2. Klipper emits ACCEL_TO_DECEL and SQUARE_CORNER_VELOCITY
+        let klipper = PrinterProfile::presets()
+            .into_iter()
+            .find(|pr| pr.gcode_flavor == GcodeFlavor::Klipper)
+            .expect("Klipper printer exists");
+        let res_k = slice_plate(&[obj], &klipper, &filament, &p, &CalibrationHook::None);
+        let gcode_k = generate_full_gcode(&res_k, &klipper, &filament, &p);
+        assert!(gcode_k.contains("ACCEL_TO_DECEL="));
+        assert!(gcode_k.contains("SQUARE_CORNER_VELOCITY="));
+    }
+
+    #[test]
+    fn bloque_d_prime_tower_draft_shield_skirt_height_and_fuzzy_skin_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(16.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::presets().remove(0);
+        let filament = FilamentProfile::presets().remove(0);
+
+        let mut base = ProcessProfile::presets().remove(2);
+        base.enable_support = false;
+        let res_base = slice_plate(&[obj.clone()], &printer, &filament, &base, &CalibrationHook::None);
+
+        // 1. Prime tower + multi-layer skirt + draft shield + Perlin fuzzy skin
+        let mut p = base.clone();
+        p.prime_tower = true;
+        p.prime_tower_width = 25.0;
+        p.skirt_height = 4;
+        p.draft_shield = DraftShieldMode::Limited;
+        p.fuzzy_skin = FuzzySkinMode::Contour;
+        p.fuzzy_skin_noise_type = FuzzySkinNoise::Perlin;
+        p.fuzzy_skin_thickness = 0.35;
+        p.fuzzy_skin_point_dist = 0.8;
+
+        let res_d = slice_plate(&[obj], &printer, &filament, &p, &CalibrationHook::None);
+        // Layer 3 should have SkirtBrim segments (multi-layer skirt + draft shield + prime tower)
+        let l3_skirt = res_d.layers[3]
+            .segments
+            .iter()
+            .filter(|s| s.kind == FeatureKind::SkirtBrim)
+            .count();
+        assert!(l3_skirt >= 12, "Expected prime tower + draft shield + skirt on layer 3, got {l3_skirt}");
+
+        // Fuzzy skin subdivides outer walls -> noticeably more outer wall segments on layer 5
+        let base_ow = res_base.layers[5]
+            .segments
+            .iter()
+            .filter(|s| s.kind == FeatureKind::OuterWall)
+            .count();
+        let fuzzy_ow = res_d.layers[5]
+            .segments
+            .iter()
+            .filter(|s| s.kind == FeatureKind::OuterWall)
+            .count();
+        assert!(
+            fuzzy_ow > base_ow * 3,
+            "Expected Fuzzy Skin to subdivide outer wall (base={base_ow}, fuzzy={fuzzy_ow})"
+        );
+    }
+
+    #[test]
+    fn printer_settings_hardware_gcode_and_warnings_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(12.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let mut proc_cfg = ProcessProfile::presets().remove(2);
+        proc_cfg.enable_support = false;
+
+        // 1. QIDI Plus4: active chamber heater (M141) + Klipper adaptive bed mesh (KAMP)
+        let qidi = PrinterProfile::default_for("QIDI", "Plus4").unwrap();
+        let abs = FilamentProfile::presets().remove(0);
+        let res_qidi = slice_plate(&[obj.clone()], &qidi, &abs, &proc_cfg, &CalibrationHook::None);
+        let gcode_qidi = generate_full_gcode(&res_qidi, &qidi, &abs, &proc_cfg);
+        assert!(gcode_qidi.contains("M141 S55"), "Expected M141 active chamber temp");
+        assert!(
+            gcode_qidi.contains("BED_MESH_CALIBRATE ADAPTIVE=1"),
+            "Expected Klipper adaptive bed mesh"
+        );
+
+        // 2. Bambu Lab X1-Carbon: auxiliary part fan (M106 P2)
+        let x1c = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let mut proc_aux = proc_cfg.clone();
+        proc_aux.aux_part_fan_pct = 70.0;
+        let pla = FilamentProfile::presets().remove(0);
+        let res_x1c = slice_plate(&[obj.clone()], &x1c, &pla, &proc_aux, &CalibrationHook::None);
+        let gcode_x1c = generate_full_gcode(&res_x1c, &x1c, &pla, &proc_aux);
+        assert!(gcode_x1c.contains("M106 P2 S"), "Expected auxiliary fan M106 P2");
+
+        // 3. Artillery Sidewinder X3 Pro: M201/M203 limits, z_offset, disable_m73, timelapse_gcode, abrasive warning
+        let mut x3 = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        x3.z_offset = 0.15;
+        x3.disable_m73 = true;
+        x3.timelapse_gcode = "M240 ; Snap photo".to_string();
+        let mut abrasive = FilamentProfile::presets().remove(0);
+        abrasive.abrasive = true;
+        let res_x3 = slice_plate(&[obj], &x3, &abrasive, &proc_cfg, &CalibrationHook::None);
+        assert!(
+            res_x3.warnings.iter().any(|w| w.contains("Hardened")),
+            "Expected abrasive nozzle warning on Brass nozzle, got {:?}",
+            res_x3.warnings
+        );
+        let gcode_x3 = generate_full_gcode(&res_x3, &x3, &abrasive, &proc_cfg);
+        assert!(gcode_x3.contains("M201 X"), "Expected Marlin M201 acceleration limits");
+        assert!(gcode_x3.contains("M203 X"), "Expected Marlin M203 feedrate limits");
+        assert!(!gcode_x3.contains("\nM73 "), "Expected M73 disabled");
+        assert!(gcode_x3.contains("M240 ; Snap photo"), "Expected timelapse G-code");
+        // Layer 0 z = 0.20 + z_offset 0.15 = 0.350
+        assert!(gcode_x3.contains("G1 Z0.350 "), "Expected z_offset applied to layer Z");
     }
 }

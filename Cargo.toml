@@ -5,10 +5,19 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/FerriTools/FerriSlicer"
 description = "FerriSlicer — a fast, memory-safe Rust 3D slicer"
+default-run = "ferrislicer"
+
+[lib]
+name = "ferrislicer"
+path = "src/lib.rs"
 
 [[bin]]
 name = "ferrislicer"
 path = "src/main.rs"
+
+[[bin]]
+name = "ferrislicer-mcp"
+path = "src/bin/ferrislicer-mcp.rs"
 
 [dependencies]
 animateicons-egui = "0.1.1"

@@ -19,9 +19,11 @@ use crate::mesh::{
     Vec3,
 };
 use crate::profiles::{
-    AdhesionType, CalibrationHook, FilamentProfile, FuzzySkinMode, GcodeFlavor, InfillPattern,
-    IroningType, Kinematics, PrintSequence, PrinterProfile, ProcessProfile, ScarfSeamMode,
-    SeamPosition, SupportPattern, SupportType, SurfacePattern, WallGenerator, WallOrder, ZHopType,
+    AdhesionType, BedShape, CalibrationHook, CounterboreBridging, DraftShieldMode, ExtruderType,
+    FilamentProfile, FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern, IroningType,
+    Kinematics, NozzleType, PrintSequence, PrinterProfile, ProcessProfile, ScarfSeamMode,
+    SeamPosition, SupportPattern, SupportStyle, SupportType, SurfacePattern, ThumbnailFormat,
+    WallGenerator, WallOrder, ZHopType,
 };
 use crate::slicer::{
     generate_full_gcode_with_thumbnails, generate_gcode_snippet, slice_plate,
@@ -66,16 +68,18 @@ enum ProcessTab {
     Speed,
     Support,
     Cooling,
+    Multimaterial,
     Others,
 }
 
 impl ProcessTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Quality,
         Self::Strength,
         Self::Speed,
         Self::Support,
         Self::Cooling,
+        Self::Multimaterial,
         Self::Others,
     ];
 
@@ -86,6 +90,7 @@ impl ProcessTab {
             Self::Speed => "Speed",
             Self::Support => "Support",
             Self::Cooling => "Cooling",
+            Self::Multimaterial => "Multimaterial",
             Self::Others => "Others",
         }
     }
@@ -100,25 +105,48 @@ enum DbModalKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrinterSettingsTab {
     BasicInfo,
-    MachineGcode,
-    Motion,
     Extruder,
+    Motion,
+    Multimaterial,
+    MachineGcode,
 }
 
 impl PrinterSettingsTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::BasicInfo,
-        Self::MachineGcode,
-        Self::Motion,
         Self::Extruder,
+        Self::Motion,
+        Self::Multimaterial,
+        Self::MachineGcode,
     ];
 
     fn label(self) -> &'static str {
         match self {
             Self::BasicInfo => "Basic Info",
-            Self::MachineGcode => "Machine G-code",
-            Self::Motion => "Motion",
             Self::Extruder => "Extruder",
+            Self::Motion => "Motion",
+            Self::Multimaterial => "Multimaterial",
+            Self::MachineGcode => "Machine G-code",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::BasicInfo => "Volume, hardware & firmware",
+            Self::Extruder => "Nozzle, retraction & Z-hop",
+            Self::Motion => "Speeds, accel & jerk limits",
+            Self::Multimaterial => "Toolheads & AMS / MMU",
+            Self::MachineGcode => "Start, end & hook scripts",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::BasicInfo => Icon::Printer,
+            Self::Extruder => Icon::Thermometer,
+            Self::Motion => Icon::Move,
+            Self::Multimaterial => Icon::Layers,
+            Self::MachineGcode => Icon::Settings,
         }
     }
 }
@@ -436,6 +464,7 @@ pub struct LaunchConfig {
     pub initial_mesh: Option<PathBuf>,
     pub start_on_home: bool,
     pub initial_sample: Option<String>,
+    pub open_printer_settings: bool,
 }
 
 impl Default for LaunchConfig {
@@ -443,10 +472,11 @@ impl Default for LaunchConfig {
         Self {
             screenshot_path: None,
             initial_mode: WorkspaceMode::Prepare,
-            initial_theme: UiTheme::SolidDark,
+            initial_theme: UiTheme::ForgeDark,
             initial_mesh: None,
             start_on_home: true,
             initial_sample: None,
+            open_printer_settings: false,
         }
     }
 }
@@ -517,6 +547,7 @@ pub struct FerriSlicerApp {
     db_modal: Option<DbModalKind>,
     printer_settings_open: bool,
     printer_settings_tab: PrinterSettingsTab,
+    printer_gcode_hook: usize,
     db_search: String,
     db_filter: String,
     printer_combo_search: String,
@@ -691,8 +722,9 @@ impl FerriSlicerApp {
             command_query: String::new(),
             shortcuts_open: false,
             db_modal: None,
-            printer_settings_open: false,
-            printer_settings_tab: PrinterSettingsTab::MachineGcode,
+            printer_settings_open: config.open_printer_settings,
+            printer_settings_tab: PrinterSettingsTab::BasicInfo,
+            printer_gcode_hook: 0,
             db_search: String::new(),
             db_filter: "All".to_string(),
             printer_combo_search: String::new(),
@@ -1025,7 +1057,7 @@ impl FerriSlicerApp {
                             ui.spinner();
                             ui.label(
                                 RichText::new(stage)
-                                    .size(12.0)
+                                    .size(13.5)
                                     .strong()
                                     .color(tokens.text_primary),
                             );
@@ -1034,7 +1066,7 @@ impl FerriSlicerApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new("Cancel")
-                                                .size(10.5)
+                                                .size(12.0)
                                                 .color(tokens.danger),
                                         )
                                         .fill(tokens.bg_input)
@@ -1064,7 +1096,7 @@ impl FerriSlicerApp {
                         };
                         ui.label(
                             RichText::new(detail)
-                                .size(10.0)
+                                .size(11.5)
                                 .monospace()
                                 .color(tokens.text_muted),
                         );
@@ -1814,13 +1846,13 @@ impl FerriSlicerApp {
             paint_inline_icon(ui, 20.0, Icon::Logo, tokens.accent);
             ui.label(
                 RichText::new("FerriSlicer")
-                    .size(14.0)
+                    .size(15.5)
                     .strong()
                     .color(tokens.text_primary),
             );
             ui.label(
                 RichText::new("0.0.1")
-                    .size(10.5)
+                    .size(12.0)
                     .monospace()
                     .color(tokens.text_muted),
             );
@@ -1865,7 +1897,7 @@ impl FerriSlicerApp {
                         let tab_resp = ui.add(
                             egui::Button::new(
                                 RichText::new(&plate.title)
-                                    .size(11.5)
+                                    .size(13.0)
                                     .color(if active {
                                         tokens.text_primary
                                     } else {
@@ -1947,7 +1979,7 @@ impl FerriSlicerApp {
                             for mode in WorkspaceMode::ALL {
                                 let selected = self.mode == mode;
                                 let btn = egui::Button::new(
-                                    RichText::new(mode.label()).size(11.5).color(if selected {
+                                    RichText::new(mode.label()).size(13.0).color(if selected {
                                         tokens.accent_text
                                     } else {
                                         tokens.text_secondary
@@ -2130,7 +2162,7 @@ impl FerriSlicerApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let export_btn = egui::Button::new(
                     RichText::new("Export G-code")
-                        .size(12.0)
+                        .size(13.5)
                         .strong()
                         .color(tokens.text_primary),
                 )
@@ -2151,7 +2183,7 @@ impl FerriSlicerApp {
                 };
                 let slice_btn = egui::Button::new(
                     RichText::new(slice_label)
-                        .size(12.0)
+                        .size(13.5)
                         .strong()
                         .color(tokens.accent_text),
                 )
@@ -2209,7 +2241,7 @@ impl FerriSlicerApp {
                         paint_inline_icon(ui, 14.0, Icon::Printer, tokens.accent);
                         ui.label(
                             RichText::new("Printer")
-                                .size(11.0)
+                                .size(12.5)
                                 .strong()
                                 .color(tokens.text_secondary),
                         );
@@ -2315,7 +2347,7 @@ impl FerriSlicerApp {
                                 }
                                 ui.label(
                                     RichText::new(format!("{}/{}", matching_indices.len(), printer_count))
-                                        .size(9.5)
+                                        .size(11.0)
                                         .monospace()
                                         .color(tokens.text_muted),
                                 );
@@ -2339,14 +2371,14 @@ impl FerriSlicerApp {
                                     if fav_indices.is_empty() && other_indices.is_empty() {
                                         ui.label(
                                             RichText::new("No matching printers")
-                                                .size(10.5)
+                                                .size(12.0)
                                                 .color(tokens.text_muted),
                                         );
                                     } else {
                                         if !fav_indices.is_empty() {
                                             ui.label(
                                                 RichText::new("FAVORITES")
-                                                    .size(9.0)
+                                                    .size(10.5)
                                                     .strong()
                                                     .color(Color32::from_rgb(245, 158, 11)),
                                             );
@@ -2428,19 +2460,19 @@ impl FerriSlicerApp {
                                 p.kinematics.label(),
                                 p.gcode_flavor.label()
                             ))
-                            .size(9.8)
+                            .size(11.3)
                             .monospace()
                             .color(tokens.text_muted),
                         );
                     });
                     // Quick Nozzle Size selector pills
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Nozzle").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Nozzle").size(11.5).color(tokens.text_muted));
                         for &noz in &PrinterProfile::NOZZLE_SIZES {
                             let active = (p.nozzle_diameter - noz).abs() < 0.01;
                             let btn = egui::Button::new(
                                 RichText::new(format!("{noz:.1}"))
-                                    .size(9.5)
+                                    .size(11.0)
                                     .monospace()
                                     .color(if active {
                                         tokens.accent_text
@@ -2486,7 +2518,7 @@ impl FerriSlicerApp {
                         ui.painter().circle_filled(r.center(), 4.5, swatch);
                         ui.label(
                             RichText::new("Filament")
-                                .size(11.0)
+                                .size(12.5)
                                 .strong()
                                 .color(tokens.text_secondary),
                         );
@@ -2594,7 +2626,7 @@ impl FerriSlicerApp {
                                 }
                                 ui.label(
                                     RichText::new(format!("{}/{}", matching_indices.len(), fil_count))
-                                        .size(9.5)
+                                        .size(11.0)
                                         .monospace()
                                         .color(tokens.text_muted),
                                 );
@@ -2618,14 +2650,14 @@ impl FerriSlicerApp {
                                     if fav_indices.is_empty() && other_indices.is_empty() {
                                         ui.label(
                                             RichText::new("No matching materials")
-                                                .size(10.5)
+                                                .size(12.0)
                                                 .color(tokens.text_muted),
                                         );
                                     } else {
                                         if !fav_indices.is_empty() {
                                             ui.label(
                                                 RichText::new("FAVORITES")
-                                                    .size(9.0)
+                                                    .size(10.5)
                                                     .strong()
                                                     .color(Color32::from_rgb(245, 158, 11)),
                                             );
@@ -2720,14 +2752,14 @@ impl FerriSlicerApp {
                     let printer_max_nozzle = self.printers[self.active_printer].max_nozzle_temp;
                     let f = &mut self.filaments[self.active_filament];
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Nozzle").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Nozzle").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(egui::DragValue::new(&mut f.nozzle_temp).range(170.0..=350.0).suffix("°C"))
                             .changed()
                         {
                             dirty = true;
                         }
-                        ui.label(RichText::new("1st").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("1st").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut f.first_layer_nozzle_temp)
@@ -2740,14 +2772,14 @@ impl FerriSlicerApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Bed").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Bed").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(egui::DragValue::new(&mut f.bed_temp).range(0.0..=120.0).suffix("°C"))
                             .changed()
                         {
                             dirty = true;
                         }
-                        ui.label(RichText::new("PA").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("PA").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut f.pressure_advance)
@@ -2759,7 +2791,7 @@ impl FerriSlicerApp {
                         {
                             dirty = true;
                         }
-                        ui.label(RichText::new("Flow").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Flow").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(egui::DragValue::new(&mut f.flow_ratio).speed(0.01).range(0.75..=1.25))
                             .changed()
@@ -2768,7 +2800,7 @@ impl FerriSlicerApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Max Vol").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Max Vol").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut f.max_volumetric_speed)
@@ -2780,7 +2812,7 @@ impl FerriSlicerApp {
                         {
                             dirty = true;
                         }
-                        ui.label(RichText::new("Shrink").size(10.0).color(tokens.text_muted));
+                        ui.label(RichText::new("Shrink").size(11.5).color(tokens.text_muted));
                         if ui
                             .add(
                                 egui::DragValue::new(&mut f.shrinkage_xy_pct)
@@ -2799,19 +2831,19 @@ impl FerriSlicerApp {
                             RichText::new(format!(
                                 "⚠ Exceeds printer max nozzle ({printer_max_nozzle:.0}°C)"
                             ))
-                            .size(9.8)
+                            .size(11.3)
                             .color(tokens.danger),
                         );
                     } else if f.needs_enclosure && !printer_enclosed {
                         ui.label(
                             RichText::new("⚠ Enclosure recommended for this material")
-                                .size(9.8)
+                                .size(11.3)
                                 .color(tokens.warning),
                         );
                     } else if f.abrasive {
                         ui.label(
                             RichText::new("ℹ Abrasive composite — hardened nozzle advised")
-                                .size(9.8)
+                                .size(11.3)
                                 .color(tokens.warning),
                         );
                     }
@@ -2825,7 +2857,7 @@ impl FerriSlicerApp {
                         paint_inline_icon(ui, 14.0, Icon::Layers, tokens.accent);
                         ui.label(
                             RichText::new("Process")
-                                .size(11.0)
+                                .size(12.5)
                                 .strong()
                                 .color(tokens.text_secondary),
                         );
@@ -2884,7 +2916,7 @@ impl FerriSlicerApp {
                             for tab in ProcessTab::ALL {
                                 let active = self.process_tab == tab;
                                 let b = egui::Button::new(
-                                    RichText::new(tab.label()).size(9.8).color(if active {
+                                    RichText::new(tab.label()).size(11.3).color(if active {
                                         tokens.accent_text
                                     } else {
                                         tokens.text_muted
@@ -2946,12 +2978,21 @@ impl FerriSlicerApp {
                         if want("Support line width") {
                             dirty |= param_drag(ui, "Support line width", &mut proc.support_line_width, 0.01, 0.20..=0.90, " mm", tokens);
                         }
+                        if want("Bridge line width") {
+                            dirty |= param_drag(ui, "Bridge line width", &mut proc.bridge_line_width, 0.01, 0.20..=1.00, " mm", tokens);
+                        }
 
                         if !filtering {
                             sub_heading(ui, "SEAM, WALLS & PRECISION", tokens);
                         }
                         if want("Seam position") {
                             dirty |= param_enum(ui, "Seam position", "seam_cb", &mut proc.seam_position, &SeamPosition::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Staggered inner seams") {
+                            dirty |= ui.checkbox(&mut proc.staggered_inner_seams, "Staggered inner seams").changed();
+                        }
+                        if want("Seam gap percentage") {
+                            dirty |= param_drag(ui, "Seam gap", &mut proc.seam_gap_pct, 1.0, 0.0..=40.0, "%", tokens);
                         }
                         if want("Scarf joint seam invisible") {
                             dirty |= param_enum(ui, "Scarf joint seam", "scarf_cb", &mut proc.scarf_seam, &ScarfSeamMode::ALL, |v| v.label(), tokens);
@@ -2991,8 +3032,38 @@ impl FerriSlicerApp {
                         if want("Bridge flow") {
                             dirty |= param_drag(ui, "Bridge flow", &mut proc.bridge_flow, 0.02, 0.5..=1.3, "", tokens);
                         }
+                        if want("Bridge density") {
+                            dirty |= param_drag(ui, "Bridge density", &mut proc.bridge_density_pct, 2.0, 25.0..=150.0, "%", tokens);
+                        }
+                        if want("Bridge angle") {
+                            dirty |= param_drag(ui, "Bridge angle", &mut proc.bridge_angle_deg, 5.0, 0.0..=180.0, "°", tokens);
+                        }
                         if want("Thick bridges") {
                             dirty |= ui.checkbox(&mut proc.thick_bridges, "Thick bridges").changed();
+                        }
+                        if want("Counterbore hole bridging") {
+                            dirty |= param_enum(ui, "Counterbore bridging", "cbore_cb", &mut proc.counterbore_hole_bridging, &CounterboreBridging::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Avoid crossing wall detour") {
+                            dirty |= ui.checkbox(&mut proc.avoid_crossing_wall, "Avoid crossing walls").changed();
+                        }
+                        if proc.avoid_crossing_wall || filtering {
+                            if want("Avoid crossing wall max detour") {
+                                dirty |= param_drag(ui, "Max detour (0=∞)", &mut proc.avoid_crossing_wall_max_detour, 5.0, 0.0..=300.0, " mm", tokens);
+                            }
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "FLOW RATIOS", tokens);
+                        }
+                        if want("First layer flow ratio") {
+                            dirty |= param_drag(ui, "First layer flow", &mut proc.first_layer_flow_ratio, 0.01, 0.50..=1.50, "", tokens);
+                        }
+                        if want("Top surface flow ratio") {
+                            dirty |= param_drag(ui, "Top surface flow", &mut proc.top_solid_infill_flow_ratio, 0.01, 0.50..=1.50, "", tokens);
+                        }
+                        if want("Bottom surface flow ratio") {
+                            dirty |= param_drag(ui, "Bottom surface flow", &mut proc.bottom_solid_infill_flow_ratio, 0.01, 0.50..=1.50, "", tokens);
                         }
 
                         if !filtering {
@@ -3027,6 +3098,9 @@ impl FerriSlicerApp {
                         }
                         if want("Alternate extra wall") {
                             dirty |= ui.checkbox(&mut proc.alternate_extra_wall, "Alternate extra wall").changed();
+                        }
+                        if want("Ensure vertical shell thickness") {
+                            dirty |= ui.checkbox(&mut proc.ensure_vertical_shell_thickness, "Ensure vertical shell thickness").changed();
                         }
                         if want("Detect thin walls") {
                             dirty |= ui.checkbox(&mut proc.detect_thin_wall, "Detect thin walls").changed();
@@ -3099,6 +3173,9 @@ impl FerriSlicerApp {
                         if want("Small perimeters speed") {
                             dirty |= param_drag(ui, "Small perimeters", &mut proc.small_perimeter_speed_pct, 2.0, 20.0..=100.0, "%", tokens);
                         }
+                        if want("Small perimeter threshold") {
+                            dirty |= param_drag(ui, "Small perim. thresh", &mut proc.small_perimeter_threshold, 0.5, 0.0..=30.0, " mm", tokens);
+                        }
                         if want("Sparse infill speed") {
                             dirty |= param_drag(ui, "Sparse infill", &mut proc.infill_speed, 5.0, 40.0..=600.0, " mm/s", tokens);
                         }
@@ -3114,6 +3191,9 @@ impl FerriSlicerApp {
                         if want("Bridge speed") {
                             dirty |= param_drag(ui, "Bridging", &mut proc.bridge_speed, 2.0, 10.0..=120.0, " mm/s", tokens);
                         }
+                        if want("Internal bridge speed") {
+                            dirty |= param_drag(ui, "Internal bridge", &mut proc.internal_bridge_speed, 2.0, 10.0..=180.0, " mm/s", tokens);
+                        }
                         if want("Support speed") {
                             dirty |= param_drag(ui, "Support", &mut proc.support_speed, 5.0, 20.0..=300.0, " mm/s", tokens);
                         }
@@ -3126,6 +3206,9 @@ impl FerriSlicerApp {
 
                         if !filtering {
                             sub_heading(ui, "OVERHANG SPEEDS", tokens);
+                        }
+                        if want("Enable overhang speed") {
+                            dirty |= ui.checkbox(&mut proc.enable_overhang_speed, "Slow down for overhangs").changed();
                         }
                         if want("Overhang speed 10-25%") {
                             dirty |= param_drag(ui, "Overhang 10-25%", &mut proc.overhang_speed_10_25, 2.0, 10.0..=150.0, " mm/s", tokens);
@@ -3152,6 +3235,12 @@ impl FerriSlicerApp {
                         if want("Inner wall acceleration") {
                             dirty |= param_drag(ui, "Inner wall accel", &mut proc.inner_wall_accel, 250.0, 500.0..=30_000.0, " mm/s²", tokens);
                         }
+                        if want("Sparse infill acceleration") {
+                            dirty |= param_drag(ui, "Sparse infill accel", &mut proc.sparse_infill_accel, 250.0, 500.0..=35_000.0, " mm/s²", tokens);
+                        }
+                        if want("Bridge acceleration") {
+                            dirty |= param_drag(ui, "Bridge accel", &mut proc.bridge_accel, 100.0, 200.0..=15_000.0, " mm/s²", tokens);
+                        }
                         if want("First layer acceleration") {
                             dirty |= param_drag(ui, "First layer accel", &mut proc.first_layer_accel, 100.0, 200.0..=5_000.0, " mm/s²", tokens);
                         }
@@ -3161,8 +3250,34 @@ impl FerriSlicerApp {
                         if want("Travel acceleration") {
                             dirty |= param_drag(ui, "Travel accel", &mut proc.travel_accel, 250.0, 500.0..=40_000.0, " mm/s²", tokens);
                         }
+                        if want("Accel to decel cruise") {
+                            dirty |= ui.checkbox(&mut proc.accel_to_decel_enable, "Enable accel-to-decel").changed();
+                        }
+                        if proc.accel_to_decel_enable || filtering {
+                            if want("Accel to decel factor") {
+                                dirty |= param_drag(ui, "Accel-to-decel", &mut proc.accel_to_decel_factor, 5.0, 10.0..=100.0, "%", tokens);
+                            }
+                        }
+                        if want("Extrusion rate smoothing ERS") {
+                            dirty |= param_drag(ui, "Extrusion smoothing", &mut proc.extrusion_rate_smoothing, 10.0, 0.0..=1000.0, " mm³/s²", tokens);
+                        }
                         if want("XY Jerk") {
-                            dirty |= param_drag(ui, "XY Jerk", &mut proc.xy_jerk, 0.5, 2.0..=25.0, " mm/s", tokens);
+                            dirty |= param_drag(ui, "Default XY Jerk", &mut proc.xy_jerk, 0.5, 2.0..=25.0, " mm/s", tokens);
+                        }
+                        if want("Outer wall jerk") {
+                            dirty |= param_drag(ui, "Outer wall jerk", &mut proc.outer_wall_jerk, 0.5, 1.0..=25.0, " mm/s", tokens);
+                        }
+                        if want("Inner wall jerk") {
+                            dirty |= param_drag(ui, "Inner wall jerk", &mut proc.inner_wall_jerk, 0.5, 1.0..=25.0, " mm/s", tokens);
+                        }
+                        if want("Infill jerk") {
+                            dirty |= param_drag(ui, "Infill jerk", &mut proc.infill_jerk, 0.5, 1.0..=30.0, " mm/s", tokens);
+                        }
+                        if want("Top surface jerk") {
+                            dirty |= param_drag(ui, "Top surface jerk", &mut proc.top_surface_jerk, 0.5, 1.0..=25.0, " mm/s", tokens);
+                        }
+                        if want("Travel jerk") {
+                            dirty |= param_drag(ui, "Travel jerk", &mut proc.travel_jerk, 0.5, 1.0..=30.0, " mm/s", tokens);
                         }
                     }
 
@@ -3177,8 +3292,14 @@ impl FerriSlicerApp {
                         if want("Support type tree organic normal") {
                             dirty |= param_enum(ui, "Support type", "suptype_cb", &mut proc.support_type, &SupportType::ALL, |v| v.label(), tokens);
                         }
+                        if want("Support style grid snug organic slim strong hybrid") {
+                            dirty |= param_enum(ui, "Support style", "supstyle_cb", &mut proc.support_style, &SupportStyle::ALL, |v| v.label(), tokens);
+                        }
                         if want("Support base pattern rectilinear grid hollow") {
                             dirty |= param_enum(ui, "Base pattern", "suppat_cb", &mut proc.support_pattern, &SupportPattern::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Support base pattern spacing") {
+                            dirty |= param_drag(ui, "Base pattern spacing", &mut proc.support_base_pattern_spacing, 0.25, 0.8..=8.0, " mm", tokens);
                         }
                         if want("Overhang threshold angle") {
                             dirty |= param_drag(ui, "Overhang angle", &mut proc.overhang_threshold_deg, 1.0, 15.0..=75.0, "°", tokens);
@@ -3186,11 +3307,17 @@ impl FerriSlicerApp {
                         if want("Support on build plate only") {
                             dirty |= ui.checkbox(&mut proc.support_on_build_plate_only, "On build plate only").changed();
                         }
+                        if want("Support critical regions only") {
+                            dirty |= ui.checkbox(&mut proc.support_critical_regions_only, "Support critical regions only").changed();
+                        }
                         if want("Remove small overhangs") {
                             dirty |= ui.checkbox(&mut proc.remove_small_overhangs, "Remove small overhangs").changed();
                         }
                         if want("Dont support bridges") {
                             dirty |= ui.checkbox(&mut proc.dont_support_bridges, "Don't support bridges").changed();
+                        }
+                        if want("Max bridge length") {
+                            dirty |= param_drag(ui, "Max bridge length", &mut proc.max_bridge_length, 0.5, 2.0..=40.0, " mm", tokens);
                         }
                         if want("Support density") {
                             dirty |= param_drag(ui, "Support density", &mut proc.support_density, 1.0, 5.0..=50.0, "%", tokens);
@@ -3207,10 +3334,22 @@ impl FerriSlicerApp {
                                 dirty |= param_drag(ui, "Branch angle", &mut proc.tree_branch_angle, 1.0, 15.0..=65.0, "°", tokens);
                             }
                             if want("Tree branch diameter") {
-                                dirty |= param_drag(ui, "Branch diameter", &mut proc.tree_branch_diameter, 0.5, 3.0..=16.0, " mm", tokens);
+                                dirty |= param_drag(ui, "Branch diameter", &mut proc.tree_branch_diameter, 0.5, 2.0..=16.0, " mm", tokens);
+                            }
+                            if want("Tree branch diameter angle") {
+                                dirty |= param_drag(ui, "Branch diam. angle", &mut proc.tree_branch_diameter_angle, 0.5, 0.0..=20.0, "°", tokens);
+                            }
+                            if want("Tree branch distance") {
+                                dirty |= param_drag(ui, "Branch distance", &mut proc.tree_branch_distance, 0.5, 1.0..=20.0, " mm", tokens);
                             }
                             if want("Tree tip diameter") {
-                                dirty |= param_drag(ui, "Tip diameter", &mut proc.tree_tip_diameter, 0.1, 0.8..=5.0, " mm", tokens);
+                                dirty |= param_drag(ui, "Tip diameter", &mut proc.tree_tip_diameter, 0.1, 0.4..=5.0, " mm", tokens);
+                            }
+                            if want("Tree support auto brim") {
+                                dirty |= ui.checkbox(&mut proc.tree_support_auto_brim, "Auto tree brim").changed();
+                            }
+                            if want("Tree support brim width") {
+                                dirty |= param_drag(ui, "Tree brim width", &mut proc.tree_support_brim_width, 0.5, 0.0..=8.0, " mm", tokens);
                             }
                         }
 
@@ -3222,6 +3361,9 @@ impl FerriSlicerApp {
                         }
                         if want("Support bottom Z distance") {
                             dirty |= param_drag(ui, "Bottom Z distance", &mut proc.support_bottom_z_distance, 0.02, 0.0..=0.60, " mm", tokens);
+                        }
+                        if want("Support bottom interface layers") {
+                            dirty |= param_usize(ui, "Bottom interface layers", &mut proc.support_interface_bottom_layers, 0..=6, tokens);
                         }
                         if want("Support XY object distance") {
                             dirty |= param_drag(ui, "XY gap distance", &mut proc.support_xy_distance, 0.02, 0.15..=1.50, " mm", tokens);
@@ -3275,6 +3417,64 @@ impl FerriSlicerApp {
                         }
                     }
 
+                    // --- MULTIMATERIAL ---
+                    if filtering || self.process_tab == ProcessTab::Multimaterial {
+                        if !filtering {
+                            sub_heading(ui, "WIPE / PRIME TOWER", tokens);
+                        }
+                        if want("Prime tower wipe tower") {
+                            dirty |= ui.checkbox(&mut proc.prime_tower, "Enable prime / wipe tower").changed();
+                        }
+                        if proc.prime_tower || filtering {
+                            if want("Prime tower width") {
+                                dirty |= param_drag(ui, "Tower width", &mut proc.prime_tower_width, 1.0, 12.0..=80.0, " mm", tokens);
+                            }
+                            if want("Prime volume purge") {
+                                dirty |= param_drag(ui, "Prime volume", &mut proc.prime_volume, 5.0, 10.0..=150.0, " mm³", tokens);
+                            }
+                            if want("Wipe tower position X") {
+                                dirty |= param_drag(ui, "Tower pos X", &mut proc.wipe_tower_x, 5.0, 10.0..=400.0, " mm", tokens);
+                            }
+                            if want("Wipe tower position Y") {
+                                dirty |= param_drag(ui, "Tower pos Y", &mut proc.wipe_tower_y, 5.0, 10.0..=400.0, " mm", tokens);
+                            }
+                            if want("Wipe tower brim width") {
+                                dirty |= param_drag(ui, "Tower brim width", &mut proc.wipe_tower_brim_width, 0.5, 0.0..=10.0, " mm", tokens);
+                            }
+                            if want("Wipe tower no sparse layers") {
+                                dirty |= ui.checkbox(&mut proc.wipe_tower_no_sparse_layers, "No sparse layers").changed();
+                            }
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "FILAMENT ASSIGNMENT & FLUSH", tokens);
+                        }
+                        if want("Support filament slot") {
+                            dirty |= param_usize(ui, "Support filament (0=auto)", &mut proc.support_filament, 0..=8, tokens);
+                        }
+                        if want("Support interface filament slot") {
+                            dirty |= param_usize(ui, "Interface filament (0=auto)", &mut proc.support_interface_filament, 0..=8, tokens);
+                        }
+                        if want("Flush into objects infill") {
+                            dirty |= ui.checkbox(&mut proc.flush_into_infill, "Flush into object infill").changed();
+                        }
+                        if want("Flush into support") {
+                            dirty |= ui.checkbox(&mut proc.flush_into_support, "Flush into support").changed();
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "OOZE PREVENTION", tokens);
+                        }
+                        if want("Ooze prevention standby") {
+                            dirty |= ui.checkbox(&mut proc.ooze_prevention, "Enable ooze prevention").changed();
+                        }
+                        if proc.ooze_prevention || filtering {
+                            if want("Standby temperature delta") {
+                                dirty |= param_drag(ui, "Standby temp delta", &mut proc.standby_temperature_delta, 1.0, -50.0..=0.0, " °C", tokens);
+                            }
+                        }
+                    }
+
                     // --- OTHERS ---
                     if filtering || self.process_tab == ProcessTab::Others {
                         if !filtering {
@@ -3286,14 +3486,28 @@ impl FerriSlicerApp {
                         if want("Skirt loops") {
                             dirty |= param_usize(ui, "Skirt loops", &mut proc.skirt_loops, 0..=8, tokens);
                         }
+                        if want("Skirt height layers") {
+                            dirty |= param_usize(ui, "Skirt height", &mut proc.skirt_height, 1..=20, tokens);
+                        }
                         if want("Skirt distance") {
                             dirty |= param_drag(ui, "Skirt distance", &mut proc.skirt_distance, 0.5, 0.5..=20.0, " mm", tokens);
+                        }
+                        if want("Draft shield wind ABS ASA") {
+                            dirty |= param_enum(ui, "Draft shield", "draft_cb", &mut proc.draft_shield, &DraftShieldMode::ALL, |v| v.label(), tokens);
                         }
                         if want("Brim width") {
                             dirty |= param_drag(ui, "Brim width", &mut proc.brim_width, 0.5, 1.0..=20.0, " mm", tokens);
                         }
                         if want("Brim object gap") {
                             dirty |= param_drag(ui, "Brim-object gap", &mut proc.brim_object_gap, 0.02, 0.0..=0.50, " mm", tokens);
+                        }
+                        if proc.adhesion == AdhesionType::BrimEars || filtering {
+                            if want("Brim ears max angle mouse ears") {
+                                dirty |= param_drag(ui, "Brim ears max angle", &mut proc.brim_ears_max_angle, 5.0, 30.0..=175.0, "°", tokens);
+                            }
+                            if want("Brim ears detection length") {
+                                dirty |= param_drag(ui, "Brim ears edge len", &mut proc.brim_ears_detection_length, 0.2, 0.5..=10.0, " mm", tokens);
+                            }
                         }
                         if want("Raft layers") {
                             dirty |= param_usize(ui, "Raft layers", &mut proc.raft_layers, 0..=6, tokens);
@@ -3332,6 +3546,9 @@ impl FerriSlicerApp {
                         if want("Min travel before retract") {
                             dirty |= param_drag(ui, "Min travel retract", &mut printer.min_travel_before_retract, 0.1, 0.2..=10.0, " mm", tokens);
                         }
+                        if want("Reduce infill retraction") {
+                            dirty |= ui.checkbox(&mut proc.reduce_infill_retraction, "Reduce infill retraction").changed();
+                        }
                         if want("Chamber temperature") {
                             dirty |= param_drag(ui, "Chamber temp", &mut printer.chamber_temp, 1.0, 0.0..=80.0, " °C", tokens);
                         }
@@ -3358,12 +3575,24 @@ impl FerriSlicerApp {
                             dirty |= param_enum(ui, "Fuzzy skin", "fuzzy_cb", &mut proc.fuzzy_skin, &FuzzySkinMode::ALL, |v| v.label(), tokens);
                         }
                         if proc.fuzzy_skin != FuzzySkinMode::None || filtering {
+                            if want("Fuzzy skin noise type classic perlin billow ridged") {
+                                dirty |= param_enum(ui, "Fuzzy noise", "fnoise_cb", &mut proc.fuzzy_skin_noise_type, &FuzzySkinNoise::ALL, |v| v.label(), tokens);
+                            }
+                            if want("Fuzzy skin first layer") {
+                                dirty |= ui.checkbox(&mut proc.fuzzy_skin_first_layer, "Fuzzy skin on first layer").changed();
+                            }
                             if want("Fuzzy skin thickness") {
                                 dirty |= param_drag(ui, "Fuzzy thickness", &mut proc.fuzzy_skin_thickness, 0.02, 0.05..=1.0, " mm", tokens);
                             }
                             if want("Fuzzy skin point distance") {
                                 dirty |= param_drag(ui, "Fuzzy point dist", &mut proc.fuzzy_skin_point_dist, 0.05, 0.2..=2.0, " mm", tokens);
                             }
+                        }
+                        if want("Filename format template gcode") {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Filename format").size(12.5).color(tokens.text_secondary));
+                                ui.add(egui::TextEdit::singleline(&mut proc.filename_format).desired_width(145.0));
+                            });
                         }
                     }
                 });
@@ -3398,7 +3627,7 @@ impl FerriSlicerApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Plate Name")
-                                .size(10.0)
+                                .size(11.5)
                                 .color(tokens.text_muted),
                         );
                         ui.add_sized(
@@ -3414,7 +3643,7 @@ impl FerriSlicerApp {
                     if plate.objects.is_empty() {
                         ui.label(
                             RichText::new("Plate is empty. Click Import or add a part.")
-                                .size(11.0)
+                                .size(12.5)
                                 .color(tokens.text_muted),
                         );
                     } else {
@@ -3449,7 +3678,7 @@ impl FerriSlicerApp {
                                         let lbl = ui.selectable_label(
                                             is_sel,
                                             RichText::new(&obj.name)
-                                                .size(11.5)
+                                                .size(13.0)
                                                 .color(tokens.text_primary),
                                         );
                                         if lbl.clicked() {
@@ -3465,7 +3694,7 @@ impl FerriSlicerApp {
                                             }
                                             ui.label(
                                                 RichText::new(format!("{}t", obj.mesh.triangles.len()))
-                                                    .size(9.5)
+                                                    .size(11.0)
                                                     .monospace()
                                                     .color(tokens.text_muted),
                                             );
@@ -3501,7 +3730,7 @@ impl FerriSlicerApp {
             card_frame(tokens).show(ui, |ui| {
                 ui.label(
                     RichText::new("Select an object in the Plate Browser to inspect transforms and safety checks.")
-                        .size(11.0)
+                        .size(12.5)
                         .color(tokens.text_muted),
                 );
             });
@@ -3521,13 +3750,13 @@ impl FerriSlicerApp {
             let obj = &mut plate.objects[obj_idx];
             ui.label(
                 RichText::new(&obj.name)
-                    .size(12.5)
+                    .size(14.0)
                     .strong()
                     .color(tokens.text_primary),
             );
             ui.add_space(4.0);
 
-            ui.label(RichText::new("Position (mm)").size(10.5).color(tokens.text_muted));
+            ui.label(RichText::new("Position (mm)").size(12.0).color(tokens.text_muted));
             ui.horizontal(|ui| {
                 modified |= axis_drag(ui, "X", &mut obj.transform.position.x, 0.5, -150.0..=150.0, Color32::from_rgb(239, 83, 80));
                 modified |= axis_drag(ui, "Y", &mut obj.transform.position.y, 0.5, -150.0..=150.0, Color32::from_rgb(46, 204, 113));
@@ -3535,7 +3764,7 @@ impl FerriSlicerApp {
             });
 
             ui.add_space(3.0);
-            ui.label(RichText::new("Rotation (deg)").size(10.5).color(tokens.text_muted));
+            ui.label(RichText::new("Rotation (deg)").size(12.0).color(tokens.text_muted));
             ui.horizontal(|ui| {
                 modified |= axis_drag(ui, "X", &mut obj.transform.rotation_deg.x, 1.0, -180.0..=180.0, Color32::from_rgb(239, 83, 80));
                 modified |= axis_drag(ui, "Y", &mut obj.transform.rotation_deg.y, 1.0, -180.0..=180.0, Color32::from_rgb(46, 204, 113));
@@ -3544,7 +3773,7 @@ impl FerriSlicerApp {
 
             ui.add_space(3.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Scale").size(10.5).color(tokens.text_muted));
+                ui.label(RichText::new("Scale").size(12.0).color(tokens.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.checkbox(&mut obj.transform.uniform_scale, "Uniform");
                 });
@@ -3634,7 +3863,7 @@ impl FerriSlicerApp {
                     } else {
                         "Open Edges Detected"
                     })
-                    .size(11.5)
+                    .size(13.0)
                     .strong()
                     .color(if report.is_watertight && report.fits_build_plate {
                         tokens.success
@@ -3703,7 +3932,7 @@ impl FerriSlicerApp {
             card_frame(tokens).show(ui, |ui| {
                 ui.label(
                     RichText::new("No slice data yet. Click 'Slice Plate' to inspect toolpaths.")
-                        .size(11.0)
+                        .size(12.5)
                         .color(tokens.text_muted),
                 );
             });
@@ -3713,7 +3942,7 @@ impl FerriSlicerApp {
         // Color Scheme & Playback Controls
         card_frame(tokens).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Color Scheme").size(11.0).color(tokens.text_secondary));
+                ui.label(RichText::new("Color Scheme").size(12.5).color(tokens.text_secondary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     egui::ComboBox::from_id_salt("preview_scheme")
                         .width(126.0)
@@ -3738,7 +3967,7 @@ impl FerriSlicerApp {
                             slice.layers.len(),
                             slice.layers[self.vp.current_layer].z
                         ))
-                        .size(10.5)
+                        .size(12.0)
                         .monospace()
                         .color(tokens.text_primary),
                     );
@@ -3747,7 +3976,7 @@ impl FerriSlicerApp {
                 ui.add(egui::Slider::new(&mut self.vp.current_layer, 0..=max_l).show_value(false));
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Toolhead").size(10.5).color(tokens.text_muted));
+                    ui.label(RichText::new("Toolhead").size(12.0).color(tokens.text_muted));
                     ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(80.0);
                     ui.add(
                         egui::Slider::new(&mut self.vp.current_move_frac, 0.02..=1.0)
@@ -3774,14 +4003,14 @@ impl FerriSlicerApp {
                     ui.checkbox(&mut self.vp.feature_visible[i], "");
                     let (sw, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter().rect_filled(sw, CornerRadius::same(2), color);
-                    ui.label(RichText::new(kind.label()).size(11.0).color(tokens.text_primary));
+                    ui.label(RichText::new(kind.label()).size(12.5).color(tokens.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
                                 "{} ({pct:.0}%)",
                                 SliceResult::format_duration(st.time_s)
                             ))
-                            .size(10.0)
+                            .size(11.5)
                             .monospace()
                             .color(tokens.text_muted),
                         );
@@ -3822,7 +4051,7 @@ impl FerriSlicerApp {
                     } else {
                         tokens.text_secondary
                     };
-                    ui.label(RichText::new(line).size(10.0).monospace().color(col));
+                    ui.label(RichText::new(line).size(11.5).monospace().color(col));
                 }
             });
         });
@@ -3835,7 +4064,7 @@ impl FerriSlicerApp {
         card_frame(tokens).show(ui, |ui| {
             ui.label(
                 RichText::new("OrcaSlicer-compatible procedural calibration tests with live G-code band injection.")
-                    .size(11.0)
+                    .size(12.5)
                     .color(tokens.text_muted),
             );
             ui.add_space(6.0);
@@ -3843,7 +4072,7 @@ impl FerriSlicerApp {
             for kind in CalibrationKind::ALL {
                 let selected = self.cal_kind == kind;
                 let btn = egui::Button::new(
-                    RichText::new(kind.label()).size(11.5).color(if selected {
+                    RichText::new(kind.label()).size(13.0).color(if selected {
                         tokens.accent_text
                     } else {
                         tokens.text_primary
@@ -3880,7 +4109,7 @@ impl FerriSlicerApp {
                 CalibrationKind::FlowPass1 => {
                     ui.label(
                         RichText::new("Generates a 9-chip array (-20% to +20% flow) to dial in smooth top surfaces.")
-                            .size(11.0)
+                            .size(12.5)
                             .color(tokens.text_secondary),
                     );
                 }
@@ -3903,7 +4132,7 @@ impl FerriSlicerApp {
             ui.add_space(8.0);
             let gen_btn = egui::Button::new(
                 RichText::new("Generate & Slice Test")
-                    .size(12.0)
+                    .size(13.5)
                     .strong()
                     .color(tokens.accent_text),
             )
@@ -3927,9 +4156,9 @@ impl FerriSlicerApp {
                 ui.selectable_value(&mut self.device.backend, 1, "OctoPrint");
             });
             ui.add_space(4.0);
-            ui.label(RichText::new("Printer Host URL").size(10.5).color(tokens.text_muted));
+            ui.label(RichText::new("Printer Host URL").size(12.0).color(tokens.text_muted));
             ui.text_edit_singleline(&mut self.device.host_url);
-            ui.label(RichText::new("API Key (optional)").size(10.5).color(tokens.text_muted));
+            ui.label(RichText::new("API Key (optional)").size(12.0).color(tokens.text_muted));
             ui.add(egui::TextEdit::singleline(&mut self.device.api_key).password(true));
 
             ui.add_space(6.0);
@@ -3976,7 +4205,7 @@ impl FerriSlicerApp {
                     paint_inline_icon(ui, 18.0, Icon::Printer, tokens.accent);
                     ui.label(
                         RichText::new(&self.printers[self.active_printer].name)
-                            .size(16.0)
+                            .size(17.5)
                             .strong()
                             .color(tokens.text_primary),
                     );
@@ -3992,7 +4221,7 @@ impl FerriSlicerApp {
                         } else {
                             "○ STANDBY / OFFLINE"
                         })
-                        .size(11.0)
+                        .size(12.5)
                         .monospace()
                         .color(badge_col),
                     );
@@ -4019,7 +4248,7 @@ impl FerriSlicerApp {
                         tokens,
                     );
                     card_frame(tokens).show(&mut cols[2], |ui| {
-                        ui.label(RichText::new("Motion Control").size(11.5).strong().color(tokens.text_secondary));
+                        ui.label(RichText::new("Motion Control").size(13.0).strong().color(tokens.text_secondary));
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             for cmd in ["G28 (Home)", "X +10", "Y +10", "Z +10"] {
@@ -4044,11 +4273,11 @@ impl FerriSlicerApp {
 
                 ui.add_space(12.0);
                 card_frame(tokens).show(ui, |ui| {
-                    ui.label(RichText::new("G-CODE CONSOLE").size(11.0).strong().color(tokens.text_secondary));
+                    ui.label(RichText::new("G-CODE CONSOLE").size(12.5).strong().color(tokens.text_secondary));
                     ui.add_space(4.0);
                     ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         for line in &self.device.console_log {
-                            ui.label(RichText::new(line).size(11.0).monospace().color(tokens.text_secondary));
+                            ui.label(RichText::new(line).size(12.5).monospace().color(tokens.text_secondary));
                         }
                     });
                     ui.add_space(6.0);
@@ -4075,7 +4304,7 @@ impl FerriSlicerApp {
         ui.horizontal_centered(|ui| {
             ui.label(
                 RichText::new(&self.status_message)
-                    .size(10.5)
+                    .size(12.0)
                     .color(tokens.text_secondary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4088,7 +4317,7 @@ impl FerriSlicerApp {
                         self.filaments[self.active_filament].display_name(),
                         self.processes[self.active_process].name
                     ))
-                    .size(10.2)
+                    .size(11.7)
                     .monospace()
                     .color(tokens.text_muted),
                 );
@@ -4152,7 +4381,7 @@ impl FerriSlicerApp {
                         if ui
                             .add_sized(
                                 vec2(ui.available_width(), 26.0),
-                                egui::Button::new(RichText::new(text).size(11.5))
+                                egui::Button::new(RichText::new(text).size(13.0))
                                     .fill(tokens.bg_card),
                             )
                             .clicked()
@@ -4215,7 +4444,7 @@ impl FerriSlicerApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("KEYBOARD SHORTCUTS")
-                            .size(13.0)
+                            .size(14.5)
                             .strong()
                             .monospace()
                             .color(tokens.text_primary),
@@ -4327,7 +4556,7 @@ impl FerriSlicerApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&title)
-                            .size(13.0)
+                            .size(14.5)
                             .strong()
                             .monospace()
                             .color(tokens.text_primary),
@@ -4372,7 +4601,7 @@ impl FerriSlicerApp {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                     for f in filters {
                         let active = self.db_filter == f;
-                        let btn = egui::Button::new(RichText::new(f).size(10.5).color(if active {
+                        let btn = egui::Button::new(RichText::new(f).size(12.0).color(if active {
                             tokens.accent_text
                         } else {
                             tokens.text_secondary
@@ -4446,14 +4675,14 @@ impl FerriSlicerApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("{} {}", p.vendor, p.name))
-                                                        .size(12.0)
+                                                        .size(13.5)
                                                         .strong()
                                                         .color(tokens.text_primary),
                                                 );
                                                 if p.enclosed {
                                                     ui.label(
                                                         RichText::new("ENCLOSED")
-                                                            .size(9.0)
+                                                            .size(10.5)
                                                             .monospace()
                                                             .color(tokens.success),
                                                     );
@@ -4471,7 +4700,7 @@ impl FerriSlicerApp {
                                                     p.max_nozzle_temp,
                                                     p.gcode_flavor.label()
                                                 ))
-                                                .size(10.0)
+                                                .size(11.5)
                                                 .monospace()
                                                 .color(tokens.text_muted),
                                             );
@@ -4550,20 +4779,20 @@ impl FerriSlicerApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(f.display_name())
-                                                        .size(12.0)
+                                                        .size(13.5)
                                                         .strong()
                                                         .color(tokens.text_primary),
                                                 );
                                                 ui.label(
                                                     RichText::new(&f.material)
-                                                        .size(9.5)
+                                                        .size(11.0)
                                                         .monospace()
                                                         .color(tokens.accent),
                                                 );
                                                 if f.needs_enclosure {
                                                     ui.label(
                                                         RichText::new("ENCLOSURE")
-                                                            .size(9.0)
+                                                            .size(10.5)
                                                             .monospace()
                                                             .color(tokens.warning),
                                                     );
@@ -4571,7 +4800,7 @@ impl FerriSlicerApp {
                                                 if f.abrasive {
                                                     ui.label(
                                                         RichText::new("ABRASIVE")
-                                                            .size(9.0)
+                                                            .size(10.5)
                                                             .monospace()
                                                             .color(tokens.danger),
                                                     );
@@ -4587,7 +4816,7 @@ impl FerriSlicerApp {
                                                     f.fan_percent,
                                                     f.cost_per_kg
                                                 ))
-                                                .size(10.0)
+                                                .size(11.5)
                                                 .monospace()
                                                 .color(tokens.text_muted),
                                             );
@@ -4657,271 +4886,1083 @@ impl FerriSlicerApp {
         }
     }
 
-    /// OrcaSlicer-style 4-tab Printer Settings dialog (Basic Info, Machine G-code, Motion, Extruder).
+    /// Spacious, modern 2-pane Printer Settings dialog (Basic Info, Extruder, Motion, Multimaterial, Machine G-code).
     fn draw_printer_settings_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
         let mut close_now = false;
         let mut modified = false;
         let mut reset_printer = false;
         let mut reset_gcode = false;
 
-        let printer_title = self.printers[self.active_printer].display_name();
+        let screen = ctx.screen_rect();
+        let win_w = (screen.width() - 48.0).clamp(680.0, 940.0);
+        let win_h = (screen.height() - 48.0).clamp(520.0, 660.0);
+        let sidebar_w = 208.0_f32;
+        let header_h = 64.0_f32;
+        let footer_h = 46.0_f32;
+        let body_h = (win_h - header_h - footer_h - 4.0).max(340.0);
+
+        // Snapshot header badges before mutably borrowing self.printers[active_printer]
+        let (printer_title, spec_vol, spec_kin, spec_flv, spec_noz, spec_temps, spec_thumb) = {
+            let p = &self.printers[self.active_printer];
+            (
+                p.display_name(),
+                format!(
+                    "{:.0}×{:.0}×{:.0} mm",
+                    p.build_volume.x, p.build_volume.y, p.build_volume.z
+                ),
+                p.kinematics.label().to_string(),
+                p.gcode_flavor.label().to_string(),
+                format!("{:.2} mm {}", p.nozzle_diameter, p.nozzle_type.label()),
+                format!("{:.0}°C / {:.0}°C", p.max_nozzle_temp, p.max_bed_temp),
+                if p.emit_thumbnails {
+                    p.thumbnail_format.label().to_string()
+                } else {
+                    "Off".to_string()
+                },
+            )
+        };
+
+        // Helper: elevated section card with title & optional description
+        let ps_card = |ui: &mut Ui,
+                       title: &str,
+                       subtitle: &str,
+                       add_body: &mut dyn FnMut(&mut Ui)| {
+            Frame::new()
+                .fill(tokens.bg_card)
+                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.0)
+                                .strong()
+                                .color(tokens.accent),
+                        );
+                        if !subtitle.is_empty() {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 18.0;
+                        add_body(ui);
+                    });
+                });
+            ui.add_space(12.0);
+        };
+
+        // Helper: clean aligned numeric row inside a column
+        let ps_drag = |ui: &mut Ui,
+                       label: &str,
+                       hint: &str,
+                       val: &mut f32,
+                       speed: f64,
+                       range: std::ops::RangeInclusive<f32>,
+                       suffix: &str|
+         -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let lbl = ui.label(
+                    RichText::new(label)
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                );
+                if !hint.is_empty() {
+                    lbl.on_hover_text(hint);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let resp = ui.add_sized(
+                        vec2(108.0, 24.0),
+                        egui::DragValue::new(val)
+                            .speed(speed)
+                            .range(range)
+                            .suffix(suffix),
+                    );
+                    if !hint.is_empty() {
+                        resp.clone().on_hover_text(hint);
+                    }
+                    ch = resp.changed();
+                });
+            });
+            ui.add_space(4.0);
+            ch
+        };
+
+        // Helper: clean left-aligned toggle checkbox with tooltip
+        let ps_toggle = |ui: &mut Ui, val: &mut bool, label: &str, hint: &str| -> bool {
+            let mut ch = false;
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                let resp = ui.checkbox(
+                    val,
+                    RichText::new(label).size(12.5).color(tokens.text_primary),
+                );
+                ch = resp.changed();
+                if !hint.is_empty() {
+                    resp.on_hover_text(hint);
+                }
+            });
+            ui.add_space(4.0);
+            ch
+        };
+
+        // Helper: subtle pill badge
+        let spec_badge = |ui: &mut Ui, text: &str| {
+            Frame::new()
+                .fill(tokens.bg_card)
+                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .size(11.0)
+                            .monospace()
+                            .color(tokens.text_secondary),
+                    );
+                });
+        };
+
         egui::Window::new("Printer Settings")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size(vec2(740.0, 560.0))
+            .fixed_size(vec2(win_w, win_h))
+            .max_size(vec2(win_w, win_h))
             .frame(
                 Frame::new()
                     .fill(tokens.bg_panel)
                     .stroke(Stroke::new(1.2_f32, tokens.accent))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(14)),
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
-                // Header
-                ui.horizontal(|ui| {
-                    paint_inline_icon(ui, 16.0, Icon::Settings, tokens.accent);
-                    ui.label(
-                        RichText::new(format!("PRINTER SETTINGS  —  {printer_title}"))
-                            .size(13.0)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
-                            close_now = true;
-                        }
-                        if ui
-                            .button("Reset Printer")
-                            .on_hover_text("Restore all factory defaults for this printer")
-                            .clicked()
-                        {
-                            reset_printer = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
+                ui.set_width(win_w);
+                ui.set_max_width(win_w);
+                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
-                // 4 OrcaSlicer Printer Settings tabs
-                ui.horizontal(|ui| {
-                    for tab in PrinterSettingsTab::ALL {
-                        let sel = self.printer_settings_tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(tab.label()).size(11.0).strong().color(if sel {
-                                tokens.accent_text
-                            } else {
-                                tokens.text_secondary
-                            }),
-                        )
-                        .fill(if sel { tokens.accent } else { tokens.bg_card })
-                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
-                        .corner_radius(CornerRadius::same(5));
-                        if ui.add(btn).clicked() {
-                            self.printer_settings_tab = tab;
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                let p = &mut self.printers[self.active_printer];
-                ScrollArea::vertical()
-                    .id_salt("printer_settings_scroll")
-                    .max_height(460.0)
-                    .auto_shrink([false, false])
+                // ── Top Header Bar ──────────────────────────────────────────
+                Frame::new()
+                    .fill(tokens.bg_header)
+                    .corner_radius(CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(18, 12))
                     .show(ui, |ui| {
-                        ui.set_min_size(vec2(712.0, 456.0));
-                        match self.printer_settings_tab {
-                    PrinterSettingsTab::BasicInfo => {
-                        ui.label(
-                            RichText::new("PRINTABLE AREA & HARDWARE")
-                                .size(10.0)
-                                .strong()
-                                .color(tokens.accent),
-                        );
-                        ui.add_space(4.0);
+                        ui.set_width(win_w - 36.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Build Volume (mm)").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.build_volume.x).range(80.0..=1000.0).prefix("X ")).changed();
-                            modified |= ui.add(egui::DragValue::new(&mut p.build_volume.y).range(80.0..=1000.0).prefix("Y ")).changed();
-                            modified |= ui.add(egui::DragValue::new(&mut p.build_volume.z).range(80.0..=1000.0).prefix("Z ")).changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Kinematics").size(11.0).color(tokens.text_secondary));
-                            egui::ComboBox::from_id_salt("ps_kinematics")
-                                .selected_text(p.kinematics.label())
-                                .show_ui(ui, |ui| {
-                                    for k in [
-                                        Kinematics::CoreXY,
-                                        Kinematics::BedSlinger,
-                                        Kinematics::CoreXZ,
-                                        Kinematics::IDEX,
-                                        Kinematics::Delta,
-                                    ] {
-                                        if ui.selectable_value(&mut p.kinematics, k, k.label()).changed() {
-                                            modified = true;
-                                        }
-                                    }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    paint_inline_icon(ui, 16.0, Icon::Printer, tokens.accent);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(&printer_title)
+                                            .size(15.5)
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
                                 });
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("G-code Flavor").size(11.0).color(tokens.text_secondary));
-                            egui::ComboBox::from_id_salt("ps_flavor")
-                                .selected_text(p.gcode_flavor.label())
-                                .show_ui(ui, |ui| {
-                                    for fl in GcodeFlavor::ALL {
-                                        if ui.selectable_value(&mut p.gcode_flavor, fl, fl.label()).changed() {
-                                            modified = true;
-                                        }
-                                    }
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    spec_badge(ui, &spec_vol);
+                                    spec_badge(ui, &spec_kin);
+                                    spec_badge(ui, &spec_flv);
+                                    spec_badge(ui, &spec_noz);
                                 });
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Max Nozzle").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_nozzle_temp).range(200.0..=450.0).suffix("°C")).changed();
-                            ui.label(RichText::new("Max Bed").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_bed_temp).range(0.0..=160.0).suffix("°C")).changed();
-                            ui.label(RichText::new("Chamber").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.chamber_temp).range(0.0..=90.0).suffix("°C")).changed();
-                        });
-                        ui.add_space(6.0);
-                        modified |= ui.checkbox(&mut p.enclosed, "Enclosed chamber (supports ABS/ASA/PA-CF/PC)").changed();
-                        modified |= ui.checkbox(&mut p.use_relative_e, "Use relative E distances (M83)").changed();
-                        modified |= ui.checkbox(&mut p.use_firmware_retraction, "Use firmware retraction (G10/G11)").changed();
-                        let thumb_label = format!(
-                            "Embed PNG thumbnails in G-code ({})",
-                            p.thumbnail_summary()
-                        );
-                        modified |= ui.checkbox(&mut p.emit_thumbnails, thumb_label).changed();
-                    }
-                    PrinterSettingsTab::MachineGcode => {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Placeholders: [first_layer_temperature] [first_layer_bed_temperature] [nozzle_diameter] [bed_size_x] [bed_size_y] [layer_num] [layer_z]")
-                                    .size(9.5)
-                                    .monospace()
-                                    .color(tokens.text_muted),
-                            );
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Reset G-code").clicked() {
-                                    reset_gcode = true;
+                                if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
+                                    close_now = true;
+                                }
+                                ui.add_space(6.0);
+                                let reset_btn = egui::Button::new(
+                                    RichText::new("Reset Factory Defaults")
+                                        .size(12.0)
+                                        .color(tokens.text_secondary),
+                                )
+                                .fill(tokens.bg_card)
+                                .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                                .corner_radius(CornerRadius::same(6));
+                                if ui
+                                    .add_sized(vec2(152.0, 28.0), reset_btn)
+                                    .on_hover_text("Restore all factory defaults for this printer")
+                                    .clicked()
+                                {
+                                    reset_printer = true;
                                 }
                             });
                         });
-                        ui.add_space(6.0);
+                    });
 
-                        let gcode_box = |ui: &mut Ui, label: &str, text: &mut String, rows: usize| -> bool {
-                            ui.label(
-                                RichText::new(label)
-                                    .size(10.5)
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            );
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(text)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_rows(rows)
-                                    .desired_width(f32::INFINITY)
-                                    .code_editor(),
-                            );
-                            ui.add_space(6.0);
-                            resp.changed()
-                        };
+                // Subtle header divider
+                let h_div = ui.allocate_exact_size(vec2(win_w, 1.0), egui::Sense::hover()).0;
+                ui.painter().rect_filled(h_div, 0.0, tokens.border_subtle);
 
-                        modified |= gcode_box(ui, "Machine start G-code", &mut p.machine_start_gcode, 6);
-                        modified |= gcode_box(ui, "Machine end G-code", &mut p.machine_end_gcode, 5);
-                        modified |= gcode_box(ui, "First layer G-code (Layer 1)", &mut p.first_layer_gcode, 2);
-                        modified |= gcode_box(ui, "Before layer change G-code", &mut p.before_layer_change_gcode, 2);
-                        modified |= gcode_box(ui, "Layer change G-code", &mut p.layer_change_gcode, 2);
-                        modified |= gcode_box(ui, "Pause / Filament change G-code", &mut p.pause_gcode, 1);
-                    }
-                    PrinterSettingsTab::Motion => {
-                        ui.label(
-                            RichText::new("MAXIMUM FEEDRATES & ACCELERATION LIMITS")
-                                .size(10.0)
-                                .strong()
-                                .color(tokens.accent),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Max Speed X/Y").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_speed_mm_s).range(50.0..=1500.0).suffix(" mm/s")).changed();
-                            ui.label(RichText::new("Max Speed Z").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_speed_z).range(4.0..=100.0).suffix(" mm/s")).changed();
-                            ui.label(RichText::new("Max Speed E").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_speed_e).range(10.0..=200.0).suffix(" mm/s")).changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Max Accel X/Y").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_accel_mm_s2).speed(100.0).range(500.0..=60_000.0).suffix(" mm/s²")).changed();
-                            ui.label(RichText::new("Max Accel Z").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_accel_z).speed(25.0).range(50.0..=5_000.0).suffix(" mm/s²")).changed();
-                            ui.label(RichText::new("Max Accel E").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_accel_e).speed(100.0).range(500.0..=20_000.0).suffix(" mm/s²")).changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Max Jerk X/Y").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_jerk_xy).speed(0.5).range(1.0..=40.0).suffix(" mm/s")).changed();
-                            ui.label(RichText::new("Max Jerk Z").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_jerk_z).speed(0.1).range(0.1..=5.0).suffix(" mm/s")).changed();
-                        });
-                    }
-                    PrinterSettingsTab::Extruder => {
-                        ui.label(
-                            RichText::new("NOZZLE, LAYER LIMITS & RETRACTION")
-                                .size(10.0)
-                                .strong()
-                                .color(tokens.accent),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Nozzle Diameter").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.nozzle_diameter).speed(0.05).range(0.15..=1.2).suffix(" mm")).changed();
-                            ui.label(RichText::new("Min Layer H").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.min_layer_height).speed(0.01).range(0.04..=0.4).suffix(" mm")).changed();
-                            ui.label(RichText::new("Max Layer H").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.max_layer_height).speed(0.01).range(0.12..=0.8).suffix(" mm")).changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Retraction").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.retraction_length).speed(0.1).range(0.0..=10.0).suffix(" mm")).changed();
-                            ui.label(RichText::new("Retract Spd").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.retraction_speed).range(10.0..=120.0).suffix(" mm/s")).changed();
-                            ui.label(RichText::new("Deretract Spd").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.deretraction_speed).range(10.0..=120.0).suffix(" mm/s")).changed();
-                        });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Z-Hop").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.z_hop).speed(0.05).range(0.0..=3.0).suffix(" mm")).changed();
-                            ui.label(RichText::new("Z-Hop Type").size(11.0).color(tokens.text_secondary));
-                            egui::ComboBox::from_id_salt("ps_zhop_type")
-                                .selected_text(p.z_hop_type.label())
-                                .show_ui(ui, |ui| {
-                                    for zt in ZHopType::ALL {
-                                        if ui.selectable_value(&mut p.z_hop_type, zt, zt.label()).changed() {
-                                            modified = true;
+                // ── Main 2-Pane Body (Left Rail + Right Content) ────────────
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+
+                    // Left Navigation Rail (explicit vertical layout inside horizontal_top!)
+                    ui.vertical(|ui| {
+                        ui.set_width(sidebar_w);
+                        ui.set_max_width(sidebar_w);
+                        Frame::new()
+                            .fill(tokens.bg_app)
+                            .inner_margin(Margin::symmetric(10, 12))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(sidebar_w - 20.0);
+                                    ui.set_min_height(body_h - 24.0);
+
+                                    ui.label(
+                                        RichText::new("SECTIONS")
+                                            .size(10.5)
+                                            .strong()
+                                            .monospace()
+                                            .color(tokens.text_muted),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    for tab in PrinterSettingsTab::ALL {
+                                        let sel = self.printer_settings_tab == tab;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(sidebar_w - 20.0, 48.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let bg = if sel {
+                                            tokens.accent_soft
+                                        } else if resp.hovered() {
+                                            tokens.bg_hover
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+                                        if sel {
+                                            let bar = egui::Rect::from_min_size(
+                                                egui::pos2(rect.left(), rect.top() + 8.0),
+                                                vec2(3.0, rect.height() - 16.0),
+                                            );
+                                            ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                                        }
+
+                                        let icon_rect = egui::Rect::from_center_size(
+                                            egui::pos2(rect.left() + 20.0, rect.center().y),
+                                            vec2(15.0, 15.0),
+                                        );
+                                        draw_icon(
+                                            ui.painter(),
+                                            icon_rect,
+                                            tab.icon(),
+                                            if sel { tokens.accent } else { tokens.text_muted },
+                                        );
+
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 36.0, rect.top() + 14.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            tab.label(),
+                                            FontId::proportional(13.0),
+                                            if sel { tokens.text_primary } else { tokens.text_secondary },
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 36.0, rect.top() + 32.0),
+                                            egui::Align2::LEFT_CENTER,
+                                            tab.subtitle(),
+                                            FontId::proportional(10.5),
+                                            tokens.text_muted,
+                                        );
+
+                                        if resp.clicked() {
+                                            self.printer_settings_tab = tab;
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+
+                                    // Push quick summary card to the bottom of the rail
+                                    let rem = ui.available_height() - 108.0;
+                                    if rem > 8.0 {
+                                        ui.add_space(rem);
+                                    }
+                                    Frame::new()
+                                        .fill(tokens.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(sidebar_w - 40.0);
+                                                ui.label(
+                                                    RichText::new("ACTIVE SUMMARY")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .monospace()
+                                                        .color(tokens.text_muted),
+                                                );
+                                                ui.add_space(4.0);
+                                                kv_row(ui, "Temps", &spec_temps, tokens);
+                                                kv_row(ui, "Thumbs", &spec_thumb, tokens);
+                                                kv_row(ui, "Flavor", &spec_flv, tokens);
+                                            });
+                                        });
+                                });
+                            });
+                    });
+
+                    // Vertical rail divider
+                    let v_div = ui
+                        .allocate_exact_size(vec2(1.0, body_h), egui::Sense::hover())
+                        .0;
+                    ui.painter().rect_filled(v_div, 0.0, tokens.border_subtle);
+
+                    // Right Scrollable Content Canvas (explicit vertical layout inside horizontal_top!)
+                    let content_w = (win_w - sidebar_w - 1.0).max(460.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        ui.set_max_width(content_w);
+                        Frame::new()
+                            .fill(tokens.bg_panel)
+                            .inner_margin(Margin::symmetric(20, 14))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(content_w - 40.0);
+                                    ui.set_min_height(body_h - 28.0);
+
+                            // Tab section title bar
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(self.printer_settings_tab.label())
+                                        .size(16.0)
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(self.printer_settings_tab.subtitle())
+                                        .size(12.0)
+                                        .color(tokens.text_muted),
+                                );
+                            });
+                            ui.add_space(10.0);
+
+                            let p = &mut self.printers[self.active_printer];
+                            let mut jump_to_toolchange = false;
+
+                            ScrollArea::vertical()
+                                .id_salt("printer_settings_scroll")
+                                .max_height((body_h - 62.0).max(260.0))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(content_w - 50.0);
+                                    match self.printer_settings_tab {
+                                        PrinterSettingsTab::BasicInfo => {
+                                            // Card 1: Printable Area & Geometry
+                                            ps_card(
+                                                ui,
+                                                "PRINTABLE AREA & GEOMETRY",
+                                                "Build plate dimensions, bed shape, Z-offset and sequential-print extruder clearance.",
+                                                &mut |ui| {
+                                                    ui.columns(3, |cols| {
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.label(RichText::new("Width X").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                modified |= ui.add_sized(
+                                                                    vec2(92.0, 24.0),
+                                                                    egui::DragValue::new(&mut p.build_volume.x).range(80.0..=1000.0).suffix(" mm"),
+                                                                ).changed();
+                                                            });
+                                                        });
+                                                        cols[1].horizontal(|ui| {
+                                                            ui.label(RichText::new("Depth Y").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                modified |= ui.add_sized(
+                                                                    vec2(92.0, 24.0),
+                                                                    egui::DragValue::new(&mut p.build_volume.y).range(80.0..=1000.0).suffix(" mm"),
+                                                                ).changed();
+                                                            });
+                                                        });
+                                                        cols[2].horizontal(|ui| {
+                                                            ui.label(RichText::new("Height Z").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                modified |= ui.add_sized(
+                                                                    vec2(92.0, 24.0),
+                                                                    egui::DragValue::new(&mut p.build_volume.z).range(80.0..=1000.0).suffix(" mm"),
+                                                                ).changed();
+                                                            });
+                                                        });
+                                                    });
+                                                    ui.add_space(10.0);
+                                                    ui.columns(2, |cols| {
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Bed Shape").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_bed_shape")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.bed_shape.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for bs in BedShape::ALL {
+                                                                            if ui.selectable_value(&mut p.bed_shape, bs, bs.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[0].add_space(4.0);
+                                                        modified |= ps_drag(
+                                                            &mut cols[0],
+                                                            "Clearance Radius",
+                                                            "Printhead collision radius for Print-by-Object sequencing.",
+                                                            &mut p.extruder_clearance_radius,
+                                                            0.5,
+                                                            10.0..=150.0,
+                                                            " mm",
+                                                        );
+
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Z-Offset",
+                                                            "Global vertical nozzle offset applied to all G1 Z moves.",
+                                                            &mut p.z_offset,
+                                                            0.01,
+                                                            -5.0..=5.0,
+                                                            " mm",
+                                                        );
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Clearance Height",
+                                                            "Gantry clearance height for Print-by-Object sequencing.",
+                                                            &mut p.extruder_clearance_height,
+                                                            0.5,
+                                                            10.0..=150.0,
+                                                            " mm",
+                                                        );
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 2: Architecture & Thermal Limits
+                                            ps_card(
+                                                ui,
+                                                "ARCHITECTURE & THERMAL LIMITS",
+                                                "Motion kinematics, firmware dialect, hardware drive type, and safe temperature ceilings.",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        // Left column: 4 dropdowns
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Kinematics").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_kinematics")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.kinematics.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for k in [
+                                                                            Kinematics::CoreXY,
+                                                                            Kinematics::BedSlinger,
+                                                                            Kinematics::CoreXZ,
+                                                                            Kinematics::IDEX,
+                                                                            Kinematics::Delta,
+                                                                        ] {
+                                                                            if ui.selectable_value(&mut p.kinematics, k, k.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[0].add_space(4.0);
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("G-code Flavor").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_flavor")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.gcode_flavor.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for fl in GcodeFlavor::ALL {
+                                                                            if ui.selectable_value(&mut p.gcode_flavor, fl, fl.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[0].add_space(4.0);
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Extruder Drive").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_extruder_type")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.extruder_type.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for et in ExtruderType::ALL {
+                                                                            if ui.selectable_value(&mut p.extruder_type, et, et.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[0].add_space(4.0);
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Nozzle Material").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_nozzle_type")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.nozzle_type.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for nt in NozzleType::ALL {
+                                                                            if ui.selectable_value(&mut p.nozzle_type, nt, nt.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+
+                                                        // Right column: thermal ceilings
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Max Nozzle Temp",
+                                                            "Maximum safe hotend temperature for this printer.",
+                                                            &mut p.max_nozzle_temp,
+                                                            1.0,
+                                                            200.0..=450.0,
+                                                            " °C",
+                                                        );
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Max Bed Temp",
+                                                            "Maximum heated bed temperature.",
+                                                            &mut p.max_bed_temp,
+                                                            1.0,
+                                                            0.0..=160.0,
+                                                            " °C",
+                                                        );
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Chamber Temp",
+                                                            "Target active chamber temperature (emits M141 when active chamber heater is enabled).",
+                                                            &mut p.chamber_temp,
+                                                            1.0,
+                                                            0.0..=90.0,
+                                                            " °C",
+                                                        );
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 3: Capabilities & Firmware Options
+                                            ps_card(
+                                                ui,
+                                                "HARDWARE CAPABILITIES & FIRMWARE",
+                                                "Toggle installed accessories and G-code emission flags for your firmware.",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.enclosed, "Enclosed chamber", "Printer has an enclosure suitable for ABS, ASA, PA-CF and PC.");
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.has_auxiliary_fan, "Auxiliary part fan (M106 P2)", "Emit M106 P2 commands for side/auxiliary cooling fans.");
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.support_chamber_temp_control, "Active chamber heater (M141)", "Emit M141 S... to regulate active heated chambers.");
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.support_air_filtration, "Air filtration / BentoBox", "Printer includes internal HEPA/carbon air filtration.");
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.adaptive_bed_mesh, "Adaptive bed mesh (KAMP)", "Emit BED_MESH_CALIBRATE ADAPTIVE=1 on Klipper printers.");
+
+                                                        modified |= ps_toggle(&mut cols[1], &mut p.emit_machine_limits_to_gcode, "Emit machine limits (M201/M203)", "Write M201/M203 acceleration & feedrate limits into Marlin G-code header.");
+                                                        modified |= ps_toggle(&mut cols[1], &mut p.use_relative_e, "Relative E distances (M83)", "Use M83 relative extrusion distances instead of M82 absolute.");
+                                                        modified |= ps_toggle(&mut cols[1], &mut p.use_firmware_retraction, "Firmware retraction (G10/G11)", "Use G10/G11 commands instead of explicit E-axis retractions.");
+                                                        modified |= ps_toggle(&mut cols[1], &mut p.disable_m73, "Disable M73 progress", "Suppress M73 P.. R.. progress updates in G-code.");
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 4: Embedded G-code Thumbnails
+                                            ps_card(
+                                                ui,
+                                                "EMBEDDED G-CODE THUMBNAILS",
+                                                "Preview images embedded in exported G-code for the printer screen and web UI.",
+                                                &mut |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let thumb_lbl = format!("Embed thumbnails ({})", p.thumbnail_summary());
+                                                        modified |= ui.checkbox(&mut p.emit_thumbnails, RichText::new(thumb_lbl).size(12.5)).changed();
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui.small_button("Restore Printer Default").clicked() {
+                                                                let (def_fmt, def_sizes) = PrinterProfile::default_thumbnail_config(
+                                                                    &p.vendor,
+                                                                    &p.name,
+                                                                    p.gcode_flavor,
+                                                                );
+                                                                p.thumbnail_format = def_fmt;
+                                                                p.thumbnail_sizes = def_sizes;
+                                                                p.emit_thumbnails = true;
+                                                                modified = true;
+                                                            }
+                                                        });
+                                                    });
+                                                    if p.emit_thumbnails {
+                                                        ui.add_space(8.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(RichText::new("Format").size(12.0).color(tokens.text_muted));
+                                                            ui.add_space(6.0);
+                                                            for fmt in ThumbnailFormat::ALL {
+                                                                let active = p.thumbnail_format == fmt;
+                                                                let btn = egui::Button::new(
+                                                                    RichText::new(fmt.label()).size(12.0).color(if active {
+                                                                        tokens.accent_text
+                                                                    } else {
+                                                                        tokens.text_secondary
+                                                                    }),
+                                                                )
+                                                                .fill(if active { tokens.accent } else { tokens.bg_panel })
+                                                                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                                .corner_radius(CornerRadius::same(5));
+                                                                if ui.add(btn).clicked() {
+                                                                    p.thumbnail_format = fmt;
+                                                                    modified = true;
+                                                                }
+                                                            }
+                                                        });
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.label(RichText::new("Preset Sizes").size(12.0).color(tokens.text_muted));
+                                                            ui.add_space(4.0);
+                                                            for (lbl, sizes) in [
+                                                                ("85, 230, 170 (Artillery X3/X4)", vec![(85, 85), (230, 230), (170, 170)]),
+                                                                ("160, 300 (Elegoo N4)", vec![(160, 160), (300, 300)]),
+                                                                ("210, 380 (QIDI)", vec![(210, 210), (380, 380)]),
+                                                                ("32, 300 (Klipper)", vec![(32, 32), (300, 300)]),
+                                                                ("128, 256 (Bambu)", vec![(128, 128), (256, 256)]),
+                                                                ("300×300 (Single)", vec![(300, 300)]),
+                                                            ] {
+                                                                let active = p.thumbnail_sizes == sizes;
+                                                                let btn = egui::Button::new(
+                                                                    RichText::new(lbl).size(11.5).color(if active {
+                                                                        tokens.accent_text
+                                                                    } else {
+                                                                        tokens.text_secondary
+                                                                    }),
+                                                                )
+                                                                .fill(if active { tokens.accent } else { tokens.bg_panel })
+                                                                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                                .corner_radius(CornerRadius::same(5));
+                                                                if ui.add(btn).clicked() {
+                                                                    p.thumbnail_sizes = sizes;
+                                                                    modified = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        }
+
+                                        PrinterSettingsTab::Extruder => {
+                                            // Card 1: Nozzle & Layer Height Bounds
+                                            ps_card(
+                                                ui,
+                                                "NOZZLE & LAYER HEIGHT LIMITS",
+                                                "Physical nozzle orifice and valid adaptive/fixed layer height envelope.",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "Nozzle Diameter", "Orifice diameter in mm.", &mut p.nozzle_diameter, 0.05, 0.15..=1.2, " mm");
+                                                        modified |= ps_drag(&mut cols[0], "Min Layer Height", "Minimum reliable layer height for this nozzle.", &mut p.min_layer_height, 0.01, 0.04..=0.4, " mm");
+
+                                                        cols[1].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Nozzle Material").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_ext_nozzle_type")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.nozzle_type.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for nt in NozzleType::ALL {
+                                                                            if ui.selectable_value(&mut p.nozzle_type, nt, nt.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[1].add_space(4.0);
+                                                        modified |= ps_drag(&mut cols[1], "Max Layer Height", "Maximum reliable layer height (~75% of nozzle diameter).", &mut p.max_layer_height, 0.01, 0.12..=0.8, " mm");
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 2: Retraction & Prime
+                                            ps_card(
+                                                ui,
+                                                "RETRACTION & PRIME",
+                                                "Filament pullback lengths and speeds to prevent stringing during travel moves.",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "Retraction Length", "Distance to retract filament before travel.", &mut p.retraction_length, 0.1, 0.0..=10.0, " mm");
+                                                        modified |= ps_drag(&mut cols[0], "Retraction Speed", "Speed when pulling filament back.", &mut p.retraction_speed, 1.0, 10.0..=120.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[0], "Min Travel to Retract", "Skip retraction on travel moves shorter than this.", &mut p.min_travel_before_retract, 0.1, 0.0..=10.0, " mm");
+
+                                                        modified |= ps_drag(&mut cols[1], "Extra on Restart", "Extra filament primed after unretracting (can be negative).", &mut p.retract_restart_extra, 0.02, -2.0..=2.0, " mm");
+                                                        modified |= ps_drag(&mut cols[1], "Deretraction Speed", "Speed when priming filament back into the meltzone.", &mut p.deretraction_speed, 1.0, 10.0..=120.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[1], "Toolchange Retract", "Retraction length used during filament/tool changes.", &mut p.retract_length_toolchange, 0.5, 0.0..=30.0, " mm");
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 3: Z-Hop & Wipe
+                                            ps_card(
+                                                ui,
+                                                "Z-HOP & WIPE",
+                                                "Nozzle lift clearance over printed parts and oozing wipe behavior.",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "Z-Hop Height", "Vertical lift during retracted travel moves.", &mut p.z_hop, 0.05, 0.0..=3.0, " mm");
+                                                        modified |= ps_drag(&mut cols[0], "Z-Hop Above Z", "Only perform Z-hop above this Z height.", &mut p.retract_lift_above, 0.1, 0.0..=50.0, " mm");
+                                                        modified |= ps_toggle(&mut cols[0], &mut p.wipe_while_retracting, "Wipe while retracting", "Move along the perimeter while retracting to reduce seam blobs.");
+
+                                                        cols[1].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Z-Hop Type").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                egui::ComboBox::from_id_salt("ps_zhop_type")
+                                                                    .width(136.0)
+                                                                    .selected_text(p.z_hop_type.label())
+                                                                    .show_ui(ui, |ui| {
+                                                                        for zt in ZHopType::ALL {
+                                                                            if ui.selectable_value(&mut p.z_hop_type, zt, zt.label()).changed() {
+                                                                                modified = true;
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            });
+                                                        });
+                                                        cols[1].add_space(4.0);
+                                                        modified |= ps_drag(&mut cols[1], "Wipe Distance", "Distance to wipe nozzle along wall during retract.", &mut p.wipe_distance, 0.2, 0.0..=10.0, " mm");
+                                                        modified |= ps_drag(&mut cols[1], "Retract Before Wipe", "Percentage of retraction performed before wiping starts.", &mut p.retract_before_wipe_pct, 5.0, 0.0..=100.0, "%");
+                                                        modified |= ps_toggle(&mut cols[1], &mut p.retract_on_layer_change, "Retract on layer change", "Always retract before stepping Z to the next layer.");
+                                                    });
+                                                },
+                                            );
+                                        }
+
+                                        PrinterSettingsTab::Motion => {
+                                            // Card 1: Maximum Feedrates
+                                            ps_card(
+                                                ui,
+                                                "MAXIMUM FEEDRATES",
+                                                "Hardware top speeds per axis used for time estimation and M203 limits.",
+                                                &mut |ui| {
+                                                    ui.columns(3, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "X / Y", "Maximum XY travel/print speed.", &mut p.max_speed_mm_s, 5.0, 50.0..=1500.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[1], "Z Axis", "Maximum Z-axis leadscrew/belt speed.", &mut p.max_speed_z, 1.0, 4.0..=100.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[2], "Extruder E", "Maximum extruder feedrate.", &mut p.max_speed_e, 1.0, 10.0..=200.0, " mm/s");
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 2: Maximum Accelerations
+                                            ps_card(
+                                                ui,
+                                                "MAXIMUM ACCELERATIONS",
+                                                "Axis and motion-phase acceleration ceilings (M201 / Klipper SET_VELOCITY_LIMIT).",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "Max Accel X / Y", "Overall XY acceleration ceiling.", &mut p.max_accel_mm_s2, 100.0, 500.0..=60_000.0, " mm/s²");
+                                                        modified |= ps_drag(&mut cols[0], "Max Accel Z", "Z-axis acceleration limit.", &mut p.max_accel_z, 25.0, 50.0..=5_000.0, " mm/s²");
+                                                        modified |= ps_drag(&mut cols[0], "Max Accel E", "Extruder motor acceleration limit.", &mut p.max_accel_e, 100.0, 500.0..=20_000.0, " mm/s²");
+
+                                                        modified |= ps_drag(&mut cols[1], "Accel Extruding", "Maximum acceleration while extruding.", &mut p.max_accel_extruding, 100.0, 500.0..=60_000.0, " mm/s²");
+                                                        modified |= ps_drag(&mut cols[1], "Accel Retracting", "Maximum acceleration during retractions.", &mut p.max_accel_retracting, 100.0, 500.0..=60_000.0, " mm/s²");
+                                                        modified |= ps_drag(&mut cols[1], "Accel Travel", "Maximum acceleration during non-printing travel.", &mut p.max_accel_travel, 100.0, 500.0..=60_000.0, " mm/s²");
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 3: Jerk & Junction Deviation
+                                            ps_card(
+                                                ui,
+                                                "JERK & CORNERING",
+                                                "Cornering velocity limits for Marlin (M205) and Klipper (SQUARE_CORNER_VELOCITY).",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        modified |= ps_drag(&mut cols[0], "Max Jerk X / Y", "Maximum instantaneous XY cornering speed.", &mut p.max_jerk_xy, 0.5, 1.0..=40.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[0], "Max Jerk E", "Maximum extruder jerk.", &mut p.max_jerk_e, 0.2, 0.5..=20.0, " mm/s");
+
+                                                        modified |= ps_drag(&mut cols[1], "Max Jerk Z", "Maximum Z-axis jerk.", &mut p.max_jerk_z, 0.1, 0.1..=5.0, " mm/s");
+                                                        modified |= ps_drag(&mut cols[1], "Junction Deviation", "Marlin Classic/JD cornering deviation.", &mut p.max_junction_deviation, 0.005, 0.005..=0.5, " mm");
+                                                    });
+                                                },
+                                            );
+                                        }
+
+                                        PrinterSettingsTab::Multimaterial => {
+                                            // Card 1: Toolhead & Filament Changer
+                                            ps_card(
+                                                ui,
+                                                "EXTRUDER & FILAMENT CHANGER",
+                                                "Configure independent multi-toolhead printers (IDEX, Prusa XL) or single-nozzle changers (AMS, MMU, CFS, ACE).",
+                                                &mut |ui| {
+                                                    ui.columns(2, |cols| {
+                                                        cols[0].horizontal(|ui| {
+                                                            ui.set_min_height(26.0);
+                                                            ui.label(RichText::new("Extruder / Toolhead Count").size(12.5).color(tokens.text_secondary));
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                modified |= ui.add_sized(
+                                                                    vec2(92.0, 24.0),
+                                                                    egui::DragValue::new(&mut p.extruder_count).range(1..=16),
+                                                                ).changed();
+                                                            });
+                                                        });
+                                                        cols[0].add_space(6.0);
+                                                        modified |= ps_toggle(
+                                                            &mut cols[0],
+                                                            &mut p.single_extruder_multi_material,
+                                                            "Single-extruder multi-material",
+                                                            "Enable for AMS, AMS Lite, MMU3, CFS, ACE Pro or Co Print filament changers.",
+                                                        );
+
+                                                        modified |= ps_drag(
+                                                            &mut cols[1],
+                                                            "Toolchange Retract",
+                                                            "Filament pullback length executed during tool/material swaps.",
+                                                            &mut p.retract_length_toolchange,
+                                                            0.5,
+                                                            0.0..=30.0,
+                                                            " mm",
+                                                        );
+                                                    });
+                                                },
+                                            );
+
+                                            // Card 2: Active Mode Summary + Quick Jump
+                                            let (mode_title, mode_desc) = if p.extruder_count > 1 {
+                                                (
+                                                    format!("Multi-Toolhead / IDEX ({} extruders)", p.extruder_count),
+                                                    "Each toolhead operates independently with dedicated tool-change G-code and minimal purge waste.",
+                                                )
+                                            } else if p.single_extruder_multi_material {
+                                                (
+                                                    "Single-Extruder Filament Changer (AMS / MMU / CFS / ACE)".to_string(),
+                                                    "Multiple filaments share one hotend. Pair with Prime Tower in Process → Others for clean color transitions.",
+                                                )
+                                            } else {
+                                                (
+                                                    "Single-Extruder Printer".to_string(),
+                                                    "Standard single-filament configuration. Increase toolhead count or enable Single-Extruder Multi-Material to activate swaps.",
+                                                )
+                                            };
+
+                                            ps_card(
+                                                ui,
+                                                "ACTIVE MULTIMATERIAL MODE",
+                                                "",
+                                                &mut |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.label(RichText::new(&mode_title).size(13.5).strong().color(tokens.text_primary));
+                                                            ui.add_space(3.0);
+                                                            ui.label(RichText::new(mode_desc).size(12.0).color(tokens.text_secondary));
+                                                        });
+                                                    });
+                                                    ui.add_space(10.0);
+                                                    let jump_btn = egui::Button::new(
+                                                        RichText::new("Edit Tool-change G-code →")
+                                                            .size(12.0)
+                                                            .color(tokens.accent_text),
+                                                    )
+                                                    .fill(tokens.accent)
+                                                    .corner_radius(CornerRadius::same(6));
+                                                    if ui.add(jump_btn).clicked() {
+                                                        jump_to_toolchange = true;
+                                                    }
+                                                },
+                                            );
+                                        }
+
+                                        PrinterSettingsTab::MachineGcode => {
+                                            let hooks: [(&str, &str, bool); 8] = [
+                                                ("Start", "Executed once before printing begins (homing, heating, bed mesh, purge line).", !p.machine_start_gcode.trim().is_empty()),
+                                                ("End", "Executed once after the last layer (park head, cool down, disable motors).", !p.machine_end_gcode.trim().is_empty()),
+                                                ("First Layer", "Injected right before layer 0 starts printing.", !p.first_layer_gcode.trim().is_empty()),
+                                                ("Before Layer", "Injected before every Z-step to a new layer.", !p.before_layer_change_gcode.trim().is_empty()),
+                                                ("Layer Change", "Injected immediately after moving to a new layer Z.", !p.layer_change_gcode.trim().is_empty()),
+                                                ("Tool Change", "Executed when switching extruders or AMS/MMU filament slots.", !p.tool_change_gcode.trim().is_empty()),
+                                                ("Time-lapse", "Executed on layer changes to trigger camera snapshots (e.g. M240 / TIMELAPSE_TAKE_FRAME).", !p.timelapse_gcode.trim().is_empty()),
+                                                ("Pause", "Executed when pausing for filament swaps or embedded magnets (e.g. M600 / PAUSE).", !p.pause_gcode.trim().is_empty()),
+                                            ];
+                                            let active_hook = self.printer_gcode_hook.min(hooks.len() - 1);
+
+                                            // Hook selector pill bar + Reset G-code button
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (idx, (lbl, _desc, has_code)) in hooks.iter().enumerate() {
+                                                    let sel = active_hook == idx;
+                                                    let display = if *has_code {
+                                                        format!("● {lbl}")
+                                                    } else {
+                                                        (*lbl).to_string()
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        RichText::new(display).size(12.0).color(if sel {
+                                                            tokens.accent_text
+                                                        } else {
+                                                            tokens.text_secondary
+                                                        }),
+                                                    )
+                                                    .fill(if sel { tokens.accent } else { tokens.bg_card })
+                                                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                    .corner_radius(CornerRadius::same(6));
+                                                    if ui.add(btn).clicked() {
+                                                        self.printer_gcode_hook = idx;
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(10.0);
+
+                                            let active_idx = self.printer_gcode_hook.min(hooks.len() - 1);
+                                            let (hook_name, hook_desc, _) = hooks[active_idx];
+                                            let active_text: &mut String = match active_idx {
+                                                0 => &mut p.machine_start_gcode,
+                                                1 => &mut p.machine_end_gcode,
+                                                2 => &mut p.first_layer_gcode,
+                                                3 => &mut p.before_layer_change_gcode,
+                                                4 => &mut p.layer_change_gcode,
+                                                5 => &mut p.tool_change_gcode,
+                                                6 => &mut p.timelapse_gcode,
+                                                _ => &mut p.pause_gcode,
+                                            };
+
+                                            // Main Code Editor Card
+                                            Frame::new()
+                                                .fill(tokens.bg_card)
+                                                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(14, 12))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("{hook_name} G-code"))
+                                                                .size(13.0)
+                                                                .strong()
+                                                                .color(tokens.accent),
+                                                        );
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            if ui
+                                                                .small_button("Reset All G-code")
+                                                                .on_hover_text("Restore default firmware G-code templates")
+                                                                .clicked()
+                                                            {
+                                                                reset_gcode = true;
+                                                            }
+                                                        });
+                                                    });
+                                                    ui.label(RichText::new(hook_desc).size(11.5).color(tokens.text_muted));
+                                                    ui.add_space(8.0);
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::multiline(active_text)
+                                                            .font(egui::TextStyle::Monospace)
+                                                            .desired_rows(13)
+                                                            .desired_width(f32::INFINITY)
+                                                            .code_editor(),
+                                                    );
+                                                    modified |= resp.changed();
+                                                    ui.add_space(10.0);
+
+                                                    // Clickable placeholder chips
+                                                    ui.label(
+                                                        RichText::new("INSERT PLACEHOLDER (click to append)")
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .monospace()
+                                                            .color(tokens.text_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for ph in [
+                                                            "[first_layer_temperature]",
+                                                            "[first_layer_bed_temperature]",
+                                                            "[nozzle_diameter]",
+                                                            "[bed_size_x]",
+                                                            "[bed_size_y]",
+                                                            "[layer_num]",
+                                                            "[layer_z]",
+                                                        ] {
+                                                            let chip = egui::Button::new(
+                                                                RichText::new(ph)
+                                                                    .size(11.0)
+                                                                    .monospace()
+                                                                    .color(tokens.text_secondary),
+                                                            )
+                                                            .fill(tokens.bg_panel)
+                                                            .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui.add(chip).clicked() {
+                                                                if !active_text.is_empty() && !active_text.ends_with('\n') && !active_text.ends_with(' ') {
+                                                                    active_text.push(' ');
+                                                                }
+                                                                active_text.push_str(ph);
+                                                                modified = true;
+                                                            }
+                                                        }
+                                                    });
+                                                });
                                         }
                                     }
                                 });
-                            ui.label(RichText::new("Min Travel").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.min_travel_before_retract).speed(0.1).range(0.0..=10.0).suffix(" mm")).changed();
-                        });
-                        ui.add_space(4.0);
+
+                            if jump_to_toolchange {
+                                self.printer_settings_tab = PrinterSettingsTab::MachineGcode;
+                                self.printer_gcode_hook = 5;
+                            }
+                                });
+                            });
+                    });
+                });
+
+                // Subtle footer divider
+                let f_div = ui.allocate_exact_size(vec2(win_w, 1.0), egui::Sense::hover()).0;
+                ui.painter().rect_filled(f_div, 0.0, tokens.border_subtle);
+
+                // ── Bottom Action Footer ────────────────────────────────────
+                Frame::new()
+                    .fill(tokens.bg_header)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 10,
+                    })
+                    .inner_margin(Margin::symmetric(18, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(win_w - 36.0);
                         ui.horizontal(|ui| {
-                            modified |= ui.checkbox(&mut p.wipe_while_retracting, "Wipe while retracting").changed();
-                            ui.label(RichText::new("Wipe Dist").size(11.0).color(tokens.text_secondary));
-                            modified |= ui.add(egui::DragValue::new(&mut p.wipe_distance).speed(0.2).range(0.0..=10.0).suffix(" mm")).changed();
-                            modified |= ui.checkbox(&mut p.retract_on_layer_change, "Retract on layer change").changed();
+                            ui.label(
+                                RichText::new("Changes apply immediately to the active printer profile.")
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let done_btn = egui::Button::new(
+                                    RichText::new("Done")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(tokens.accent_text),
+                                )
+                                .fill(tokens.accent)
+                                .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized(vec2(88.0, 28.0), done_btn).clicked() {
+                                    close_now = true;
+                                }
+                            });
                         });
-                    }
-                    }
                     });
             });
 
@@ -4956,7 +5997,7 @@ impl FerriSlicerApp {
     }
 
     fn ensure_sample_thumbs(&mut self, ctx: &egui::Context) {
-        let is_dark = self.ui_theme == UiTheme::SolidDark;
+        let is_dark = self.ui_theme.is_dark();
         if self.sample_thumbs.len() == 6 && self.sample_thumbs_dark == Some(is_dark) {
             return;
         }
@@ -4991,22 +6032,31 @@ impl FerriSlicerApp {
     fn draw_start_screen(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
         self.ensure_sample_thumbs(ctx);
 
-        let is_dark = self.ui_theme == UiTheme::SolidDark;
-        let nav_bg = if is_dark {
-            Color32::from_rgb(24, 76, 120)
-        } else {
-            Color32::from_rgb(35, 92, 142)
-        };
-        let nav_active = if is_dark {
-            Color32::from_rgb(38, 102, 156)
-        } else {
-            Color32::from_rgb(52, 114, 168)
+        let (nav_bg, nav_active, nav_fg, nav_muted, nav_disabled) = match self.ui_theme {
+            UiTheme::ForgeDark => (
+                Color32::from_rgb(132, 54, 24),
+                Color32::from_rgb(174, 74, 34),
+                Color32::from_rgb(255, 248, 244),
+                Color32::from_rgb(242, 198, 174),
+                Color32::from_rgba_unmultiplied(248, 224, 210, 95),
+            ),
+            UiTheme::SolidDark => (
+                Color32::from_rgb(24, 76, 120),
+                Color32::from_rgb(38, 102, 156),
+                Color32::from_rgb(242, 246, 252),
+                Color32::from_rgb(174, 204, 232),
+                Color32::from_rgba_unmultiplied(220, 234, 248, 95),
+            ),
+            UiTheme::SolidLight => (
+                Color32::from_rgb(35, 92, 142),
+                Color32::from_rgb(52, 114, 168),
+                Color32::from_rgb(242, 246, 252),
+                Color32::from_rgb(174, 204, 232),
+                Color32::from_rgba_unmultiplied(220, 234, 248, 95),
+            ),
         };
         let nav_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 24);
         let nav_divider = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
-        let nav_fg = Color32::from_rgb(242, 246, 252);
-        let nav_muted = Color32::from_rgb(174, 204, 232);
-        let nav_disabled = Color32::from_rgba_unmultiplied(220, 234, 248, 95);
 
         let active_plate_title = self.plates[self.active_plate].title.clone();
         let has_objects = !self.plates[self.active_plate].objects.is_empty();
@@ -5210,7 +6260,7 @@ impl FerriSlicerApp {
                     // Header
                     ui.label(
                         RichText::new("Start")
-                            .size(26.0)
+                            .size(27.5)
                             .strong()
                             .color(tokens.text_primary),
                     );
@@ -5219,7 +6269,7 @@ impl FerriSlicerApp {
                         RichText::new(
                             "Prepare a build plate, open a recent 3D model, or run a calibration print.",
                         )
-                        .size(12.5)
+                        .size(14.0)
                         .color(tokens.text_muted),
                     );
 
@@ -5228,7 +6278,7 @@ impl FerriSlicerApp {
                     // NEW ACTION CARDS (4 equal-width cards like SolidCraft)
                     ui.label(
                         RichText::new("New")
-                            .size(13.0)
+                            .size(14.5)
                             .strong()
                             .color(tokens.text_primary),
                     );
@@ -5283,7 +6333,7 @@ impl FerriSlicerApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Recent")
-                                .size(13.0)
+                                .size(14.5)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
@@ -5312,13 +6362,13 @@ impl FerriSlicerApp {
                                     ui.vertical(|ui| {
                                         ui.label(
                                             RichText::new("No recent 3D models yet")
-                                                .size(12.5)
+                                                .size(14.0)
                                                 .strong()
                                                 .color(tokens.text_primary),
                                         );
                                         ui.label(
                                             RichText::new("Import an STL, 3MF, or OBJ file above to start your history—or pick a ready-to-slice benchmark boat or printer calibration test below.")
-                                                .size(11.5)
+                                                .size(13.0)
                                                 .color(tokens.text_muted),
                                         );
                                     });
@@ -5365,7 +6415,7 @@ impl FerriSlicerApp {
                                         egui::pos2(row_rect.left() + 38.0, cy),
                                         egui::Align2::LEFT_CENTER,
                                         &entry.name,
-                                        FontId::proportional(12.0),
+                                        FontId::proportional(13.5),
                                         if exists {
                                             tokens.text_primary
                                         } else {
@@ -5381,14 +6431,14 @@ impl FerriSlicerApp {
                                         egui::pos2(row_rect.left() + row_rect.width() * 0.34, cy),
                                         egui::Align2::LEFT_CENTER,
                                         short_path,
-                                        FontId::monospace(10.5),
+                                        FontId::monospace(12.0),
                                         tokens.text_muted,
                                     );
                                     painter.text(
                                         egui::pos2(row_rect.right() - 96.0, cy),
                                         egui::Align2::RIGHT_CENTER,
                                         &entry.date_label,
-                                        FontId::proportional(11.0),
+                                        FontId::proportional(12.5),
                                         tokens.text_muted,
                                     );
                                     let tag_color = match entry.format.as_str() {
@@ -5405,7 +6455,7 @@ impl FerriSlicerApp {
                                         egui::pos2(row_rect.right() - 48.0, cy),
                                         egui::Align2::LEFT_CENTER,
                                         &entry.format,
-                                        FontId::monospace(10.5),
+                                        FontId::monospace(12.0),
                                         tokens.text_secondary,
                                     );
                                     if resp.clicked() && exists {
@@ -5430,14 +6480,14 @@ impl FerriSlicerApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Samples & Calibration Prints")
-                                .size(13.0)
+                                .size(14.5)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Click any model to open on the build plate")
-                                .size(11.0)
+                                .size(12.5)
                                 .color(tokens.text_muted),
                         );
                     });
@@ -5555,7 +6605,7 @@ impl FerriSlicerApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size(vec2(560.0, 500.0))
+            .fixed_size(vec2(560.0, 560.0))
             .frame(
                 Frame::new()
                     .fill(tokens.bg_panel)
@@ -5570,13 +6620,13 @@ impl FerriSlicerApp {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("FerriSlicer  v0.0.1")
-                                .size(15.5)
+                                .size(17.0)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
                         ui.label(
                             RichText::new("Fast, Parallel 3D Printing Slicer")
-                                .size(11.0)
+                                .size(12.5)
                                 .color(tokens.text_muted),
                         );
                     });
@@ -5592,11 +6642,87 @@ impl FerriSlicerApp {
                     RichText::new(
                         "Multi-threaded 3D slicer with hybrid GPU + pixel-exact Z-buffer preview, organic Tree & Normal supports, 114 printer profiles, 155 filaments, and native Klipper / Bambu / Marlin G-code export with embedded thumbnails.",
                     )
-                    .size(11.2)
+                    .size(12.7)
                     .color(tokens.text_secondary),
                 );
 
                 ui.add_space(10.0);
+
+                // Dark Theme Selector card (Solid Dark vs Forge Dark #e86a33)
+                Frame::new()
+                    .fill(tokens.bg_card)
+                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("DARK THEME")
+                                    .size(12.0)
+                                    .strong()
+                                    .monospace()
+                                    .color(tokens.accent),
+                            );
+                            ui.add_space(8.0);
+                            for (theme_opt, label, swatch) in [
+                                (
+                                    UiTheme::SolidDark,
+                                    "Solid Dark (Cobalt)",
+                                    Color32::from_rgb(68, 138, 255),
+                                ),
+                                (
+                                    UiTheme::ForgeDark,
+                                    "Forge Dark",
+                                    Color32::from_rgb(232, 106, 51),
+                                ),
+                            ] {
+                                let selected = self.ui_theme == theme_opt;
+                                let btn = Frame::new()
+                                    .fill(if selected { tokens.accent_soft } else { tokens.bg_input })
+                                    .stroke(Stroke::new(
+                                        if selected { 1.4_f32 } else { 1.0_f32 },
+                                        if selected { swatch } else { tokens.border_subtle },
+                                    ))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                vec2(10.0, 10.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                4.5,
+                                                swatch,
+                                            );
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(if selected {
+                                                        tokens.text_primary
+                                                    } else {
+                                                        tokens.text_secondary
+                                                    }),
+                                            );
+                                        });
+                                    });
+                                let resp = ui.interact(
+                                    btn.response.rect,
+                                    ui.id().with(("about_theme", label)),
+                                    egui::Sense::click(),
+                                );
+                                if resp.clicked() {
+                                    self.ui_theme = theme_opt;
+                                    self.status_message =
+                                        format!("Theme switched to {}", theme_opt.label());
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
 
                 // Application License card
                 Frame::new()
@@ -5608,7 +6734,7 @@ impl FerriSlicerApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("LICENSE")
-                                    .size(10.5)
+                                    .size(12.0)
                                     .strong()
                                     .monospace()
                                     .color(tokens.text_muted),
@@ -5621,7 +6747,7 @@ impl FerriSlicerApp {
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("MIT License")
-                                            .size(10.5)
+                                            .size(12.0)
                                             .strong()
                                             .monospace()
                                             .color(tokens.accent),
@@ -5630,7 +6756,7 @@ impl FerriSlicerApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new("© 2026 FerriSlicer Contributors")
-                                        .size(10.5)
+                                        .size(12.0)
                                         .color(tokens.text_muted),
                                 );
                             });
@@ -5640,19 +6766,19 @@ impl FerriSlicerApp {
                             RichText::new(
                                 "Released under the MIT License (see LICENSE). Free to use, copy, modify, merge, publish, and distribute with attribution, provided \"as is\" without warranty.",
                             )
-                            .size(10.5)
+                            .size(12.0)
                             .color(tokens.text_secondary),
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Repository:")
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(tokens.text_muted),
                             );
                             ui.hyperlink_to(
                                 RichText::new("github.com/FerriTools/FerriSlicer")
-                                    .size(10.5)
+                                    .size(12.0)
                                     .color(tokens.accent),
                                 "https://github.com/FerriTools/FerriSlicer",
                             );
@@ -5665,7 +6791,7 @@ impl FerriSlicerApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("OPEN-SOURCE COMPONENTS & LICENSES")
-                            .size(10.5)
+                            .size(12.0)
                             .strong()
                             .monospace()
                             .color(tokens.text_muted),
@@ -5673,7 +6799,7 @@ impl FerriSlicerApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{} components", THIRD_PARTY.len()))
-                                .size(10.0)
+                                .size(11.5)
                                 .monospace()
                                 .color(tokens.text_muted),
                         );
@@ -5701,13 +6827,13 @@ impl FerriSlicerApp {
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(*name)
-                                                .size(11.5)
+                                                .size(13.0)
                                                 .strong()
                                                 .color(tokens.text_primary),
                                         );
                                         ui.label(
                                             RichText::new(*ver)
-                                                .size(10.0)
+                                                .size(11.5)
                                                 .monospace()
                                                 .color(tokens.text_muted),
                                         );
@@ -5725,7 +6851,7 @@ impl FerriSlicerApp {
                                                     .show(ui, |ui| {
                                                         ui.label(
                                                             RichText::new(*lic)
-                                                                .size(9.8)
+                                                                .size(11.3)
                                                                 .monospace()
                                                                 .color(tokens.text_secondary),
                                                         );
@@ -5735,7 +6861,7 @@ impl FerriSlicerApp {
                                     });
                                     ui.label(
                                         RichText::new(*desc)
-                                            .size(10.2)
+                                            .size(11.7)
                                             .color(tokens.text_muted),
                                     );
                                 }
@@ -5777,7 +6903,7 @@ fn start_nav_row(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.0),
+        FontId::proportional(13.5),
         text_col,
     );
     if let Some(h) = hint {
@@ -5797,7 +6923,7 @@ fn start_nav_row(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
                 h,
-                FontId::monospace(9.5),
+                FontId::monospace(11.0),
                 fg,
             );
         } else {
@@ -5805,7 +6931,7 @@ fn start_nav_row(
                 egui::pos2(rect.right() - 10.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 h,
-                FontId::monospace(10.0),
+                FontId::monospace(11.5),
                 hint_col,
             );
         }
@@ -5872,7 +6998,7 @@ fn start_action_card(
         egui::pos2(rect.left() + 48.0, rect.center().y - 9.0),
         egui::Align2::LEFT_CENTER,
         title,
-        FontId::proportional(12.5),
+        FontId::proportional(14.0),
         if primary {
             tokens.accent
         } else {
@@ -5883,7 +7009,7 @@ fn start_action_card(
         egui::pos2(rect.left() + 48.0, rect.center().y + 9.0),
         egui::Align2::LEFT_CENTER,
         subtitle,
-        FontId::proportional(10.5),
+        FontId::proportional(12.0),
         tokens.text_muted,
     );
     resp.clicked()
@@ -5939,14 +7065,14 @@ fn start_sample_card(
         egui::pos2(rect.left() + 8.0, img_rect.bottom() + 14.0),
         egui::Align2::LEFT_CENTER,
         title,
-        FontId::proportional(11.5),
+        FontId::proportional(13.0),
         tokens.text_primary,
     );
     painter.text(
         egui::pos2(rect.left() + 8.0, img_rect.bottom() + 29.0),
         egui::Align2::LEFT_CENTER,
         subtitle,
-        FontId::proportional(9.8),
+        FontId::proportional(11.3),
         tokens.text_muted,
     );
     resp.clicked()
@@ -5956,7 +7082,7 @@ fn shortcut_group(ui: &mut Ui, heading: &str, rows: &[(&str, &str)], tokens: &Th
     card_frame(tokens).show(ui, |ui| {
         ui.label(
             RichText::new(heading)
-                .size(10.0)
+                .size(11.5)
                 .strong()
                 .monospace()
                 .color(tokens.accent),
@@ -5972,13 +7098,13 @@ fn shortcut_group(ui: &mut Ui, heading: &str, rows: &[(&str, &str)], tokens: &Th
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(keys)
-                                .size(10.0)
+                                .size(11.5)
                                 .monospace()
                                 .strong()
                                 .color(tokens.text_primary),
                         );
                     });
-                ui.label(RichText::new(desc).size(10.5).color(tokens.text_secondary));
+                ui.label(RichText::new(desc).size(12.0).color(tokens.text_secondary));
             });
             ui.add_space(2.0);
         }
@@ -6000,7 +7126,7 @@ fn card_frame(tokens: &ThemeTokens) -> Frame {
 fn section_title(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
     ui.label(
         RichText::new(text)
-            .size(10.5)
+            .size(12.0)
             .strong()
             .monospace()
             .color(tokens.text_muted),
@@ -6027,7 +7153,7 @@ fn collapsible_section_header(
             );
             ui.label(
                 RichText::new(title)
-                    .size(10.5)
+                    .size(12.0)
                     .strong()
                     .monospace()
                     .color(tokens.text_secondary),
@@ -6086,7 +7212,7 @@ fn icon_pill_button(
         egui::pos2(rect.left() + 24.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(13.0),
         fg,
     );
     resp.clicked()
@@ -6300,7 +7426,7 @@ fn sub_heading(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
     ui.add_space(4.0);
     ui.label(
         RichText::new(text)
-            .size(9.5)
+            .size(11.0)
             .strong()
             .monospace()
             .color(tokens.accent),
@@ -6318,7 +7444,7 @@ fn param_enum<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(10.5).color(tokens.text_secondary));
+        ui.label(RichText::new(label).size(12.0).color(tokens.text_secondary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(id)
                 .width(114.0)
@@ -6346,7 +7472,7 @@ fn param_drag(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(tokens.text_secondary));
+        ui.label(RichText::new(label).size(12.5).color(tokens.text_secondary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui
                 .add(
@@ -6370,7 +7496,7 @@ fn param_usize(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(11.0).color(tokens.text_secondary));
+        ui.label(RichText::new(label).size(12.5).color(tokens.text_secondary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui.add(egui::DragValue::new(value).range(range)).changed();
         });
@@ -6389,7 +7515,7 @@ fn axis_drag(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        ui.label(RichText::new(axis).size(10.5).strong().monospace().color(color));
+        ui.label(RichText::new(axis).size(12.0).strong().monospace().color(color));
         changed = ui
             .add(egui::DragValue::new(val).speed(speed).range(range).max_decimals(1))
             .changed();
@@ -6399,11 +7525,11 @@ fn axis_drag(
 
 fn kv_row(ui: &mut Ui, k: &str, v: &str, tokens: &ThemeTokens) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(k).size(10.5).color(tokens.text_muted));
+        ui.label(RichText::new(k).size(12.0).color(tokens.text_muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(v)
-                    .size(10.5)
+                    .size(12.0)
                     .monospace()
                     .color(tokens.text_primary),
             );
@@ -6423,13 +7549,13 @@ fn thermal_card(
     card_frame(tokens).show(ui, |ui| {
         ui.horizontal(|ui| {
             paint_inline_icon(ui, 14.0, Icon::Thermometer, accent);
-            ui.label(RichText::new(title).size(11.5).strong().color(tokens.text_secondary));
+            ui.label(RichText::new(title).size(13.0).strong().color(tokens.text_secondary));
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{current:.1}°C"))
-                    .size(20.0)
+                    .size(21.5)
                     .strong()
                     .monospace()
                     .color(tokens.text_primary),
@@ -6441,7 +7567,7 @@ fn thermal_card(
                         .range(0.0..=max_temp)
                         .suffix("°C"),
                 );
-                ui.label(RichText::new("Target").size(10.0).color(tokens.text_muted));
+                ui.label(RichText::new("Target").size(11.5).color(tokens.text_muted));
             });
         });
     });
@@ -6489,7 +7615,7 @@ fn dropdown_trigger_button(
             egui::pos2(text_x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            FontId::proportional(11.0),
+            FontId::proportional(12.5),
             tokens.text_primary,
         );
 

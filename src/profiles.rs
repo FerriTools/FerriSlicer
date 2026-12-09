@@ -2,6 +2,37 @@ use serde::{Deserialize, Serialize};
 
 use crate::mesh::Vec3;
 
+/// Supported embedded G-code thumbnail formats for printer displays & web UIs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThumbnailFormat {
+    /// Standard Base64 PNG (`; thumbnail begin WxH LEN`) for Klipper/Mainsail/Fluidd, Prusa, Bambu, Creality.
+    Png,
+    /// MKS / Artillery / Elegoo / QIDI ColPic v3 binary TFT format (`;simage:`, `;gimage:`, `;mimage:`).
+    ColPic,
+    /// Both ColPic (for local TFT screen) and standard Base64 PNG (for Fluidd/Mainsail/Moonraker).
+    ColPicAndPng,
+}
+
+impl ThumbnailFormat {
+    pub const ALL: [Self; 3] = [Self::Png, Self::ColPic, Self::ColPicAndPng];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG (Standard)",
+            Self::ColPic => "ColPic (TFT simage/gimage)",
+            Self::ColPicAndPng => "ColPic + PNG (TFT + Web)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::ColPic => "COLPIC",
+            Self::ColPicAndPng => "COLPIC+PNG",
+        }
+    }
+}
+
 /// Supported G-code firmware dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GcodeFlavor {
@@ -28,6 +59,73 @@ impl GcodeFlavor {
             Self::Marlin => "marlin2",
             Self::Bambu => "bambu",
         }
+    }
+}
+
+/// Build plate geometry shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BedShape {
+    Rectangular,
+    Circular,
+}
+
+impl BedShape {
+    pub const ALL: [Self; 2] = [Self::Rectangular, Self::Circular];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangular => "Rectangular",
+            Self::Circular => "Circular (Delta)",
+        }
+    }
+}
+
+/// Filament feed mechanism of the toolhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtruderType {
+    DirectDrive,
+    Bowden,
+}
+
+impl ExtruderType {
+    pub const ALL: [Self; 2] = [Self::DirectDrive, Self::Bowden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DirectDrive => "Direct Drive",
+            Self::Bowden => "Bowden",
+        }
+    }
+}
+
+/// Nozzle wear-resistance material (warns when printing abrasive filaments on Brass).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NozzleType {
+    Brass,
+    StainlessSteel,
+    HardenedSteel,
+    TungstenCarbide,
+}
+
+impl NozzleType {
+    pub const ALL: [Self; 4] = [
+        Self::Brass,
+        Self::StainlessSteel,
+        Self::HardenedSteel,
+        Self::TungstenCarbide,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brass => "Brass",
+            Self::StainlessSteel => "Stainless Steel",
+            Self::HardenedSteel => "Hardened Steel",
+            Self::TungstenCarbide => "Tungsten Carbide",
+        }
+    }
+
+    pub fn handles_abrasive(self) -> bool {
+        matches!(self, Self::HardenedSteel | Self::TungstenCarbide)
     }
 }
 
@@ -59,8 +157,12 @@ pub struct PrinterProfile {
     pub vendor: String,
     pub name: String,
     pub kinematics: Kinematics,
+    pub bed_shape: BedShape,
+    pub extruder_type: ExtruderType,
+    pub nozzle_type: NozzleType,
     pub enclosed: bool,
     pub build_volume: Vec3,
+    pub z_offset: f32,
     pub nozzle_diameter: f32,
     pub max_nozzle_temp: f32,
     pub max_bed_temp: f32,
@@ -70,6 +172,10 @@ pub struct PrinterProfile {
     pub retraction_length: f32,
     pub retraction_speed: f32,
     pub deretraction_speed: f32,
+    pub retract_restart_extra: f32,
+    pub retract_before_wipe_pct: f32,
+    pub retract_lift_above: f32,
+    pub retract_length_toolchange: f32,
     pub z_hop: f32,
     pub z_hop_type: ZHopType,
     pub wipe_while_retracting: bool,
@@ -77,19 +183,38 @@ pub struct PrinterProfile {
     pub retract_on_layer_change: bool,
     pub min_travel_before_retract: f32,
     pub chamber_temp: f32,
+    // Hardware accessories & probing
+    pub has_auxiliary_fan: bool,
+    pub support_chamber_temp_control: bool,
+    pub support_air_filtration: bool,
+    pub adaptive_bed_mesh: bool,
+    pub extruder_clearance_radius: f32,
+    pub extruder_clearance_height: f32,
+    // Multimaterial hardware
+    pub extruder_count: usize,
+    pub single_extruder_multi_material: bool,
     // OrcaSlicer Motion Ability limits
     pub max_speed_z: f32,
     pub max_speed_e: f32,
     pub max_accel_z: f32,
     pub max_accel_e: f32,
+    pub max_accel_extruding: f32,
+    pub max_accel_retracting: f32,
+    pub max_accel_travel: f32,
     pub max_jerk_xy: f32,
     pub max_jerk_z: f32,
+    pub max_jerk_e: f32,
+    pub max_junction_deviation: f32,
     // OrcaSlicer Extruder & Firmware flags
     pub min_layer_height: f32,
     pub max_layer_height: f32,
     pub use_relative_e: bool,
     pub use_firmware_retraction: bool,
+    pub emit_machine_limits_to_gcode: bool,
+    pub disable_m73: bool,
     pub emit_thumbnails: bool,
+    pub thumbnail_format: ThumbnailFormat,
+    pub thumbnail_sizes: Vec<(u32, u32)>,
     // OrcaSlicer Machine G-code templates (supports [first_layer_temperature], [first_layer_bed_temperature], [layer_num], [layer_z], etc.)
     pub machine_start_gcode: String,
     pub machine_end_gcode: String,
@@ -97,6 +222,8 @@ pub struct PrinterProfile {
     pub layer_change_gcode: String,
     pub first_layer_gcode: String,
     pub pause_gcode: String,
+    pub tool_change_gcode: String,
+    pub timelapse_gcode: String,
 }
 
 impl PrinterProfile {
@@ -196,25 +323,79 @@ impl PrinterProfile {
             .find(|p| p.vendor == vendor && p.name == name)
     }
 
-    /// Best-supported embedded G-code PNG thumbnail resolutions for this printer's firmware & display.
-    pub fn best_thumbnail_sizes(&self) -> &'static [(u32, u32)] {
-        if self.gcode_flavor == GcodeFlavor::Bambu {
-            &[(128, 128), (256, 256)]
-        } else if self.vendor.eq_ignore_ascii_case("Prusa") {
-            &[(16, 16), (220, 124)]
-        } else if self.gcode_flavor == GcodeFlavor::Klipper {
-            &[(32, 32), (300, 300)]
+    /// Best-matched factory thumbnail format & resolutions for each printer family's display/firmware.
+    pub fn default_thumbnail_config(
+        vendor: &str,
+        name: &str,
+        flavor: GcodeFlavor,
+    ) -> (ThumbnailFormat, Vec<(u32, u32)>) {
+        if vendor.eq_ignore_ascii_case("Artillery") {
+            if name.contains("X3") {
+                // Artillery Sidewinder X3 Pro/Plus TFT expects ColPic v3: simage(85), gimage(230), mimage(170)
+                return (ThumbnailFormat::ColPic, vec![(85, 85), (230, 230), (170, 170)]);
+            } else if name.contains("X4") {
+                // X4 Pro/Plus runs Klipper + MKS TFT: ColPic for screen + PNG for Fluidd/Mainsail
+                return (
+                    ThumbnailFormat::ColPicAndPng,
+                    vec![(85, 85), (230, 230), (170, 170)],
+                );
+            } else {
+                // Genius Pro / Sidewinder X2 MKS TFT
+                return (ThumbnailFormat::ColPic, vec![(100, 100), (200, 200)]);
+            }
+        }
+        if vendor.eq_ignore_ascii_case("Elegoo") {
+            if name.contains("Neptune 3") {
+                return (ThumbnailFormat::ColPic, vec![(160, 160), (200, 200)]);
+            } else if name.contains("Neptune 4") || name.contains("OrangeStorm") {
+                return (ThumbnailFormat::ColPicAndPng, vec![(160, 160), (300, 300)]);
+            } else {
+                // Centauri / Centauri Carbon
+                return (ThumbnailFormat::Png, vec![(144, 144), (300, 300)]);
+            }
+        }
+        if vendor.eq_ignore_ascii_case("QIDI") {
+            return (ThumbnailFormat::ColPicAndPng, vec![(210, 210), (380, 380)]);
+        }
+        if flavor == GcodeFlavor::Bambu {
+            return (ThumbnailFormat::Png, vec![(128, 128), (256, 256)]);
+        }
+        if vendor.eq_ignore_ascii_case("Prusa") {
+            return (ThumbnailFormat::Png, vec![(16, 16), (220, 124)]);
+        }
+        if vendor.eq_ignore_ascii_case("Creality") {
+            if flavor == GcodeFlavor::Klipper {
+                return (ThumbnailFormat::Png, vec![(96, 96), (300, 300)]);
+            } else {
+                return (ThumbnailFormat::Png, vec![(200, 200)]);
+            }
+        }
+        if vendor.eq_ignore_ascii_case("Anycubic") {
+            return (ThumbnailFormat::Png, vec![(230, 230)]);
+        }
+        if vendor.eq_ignore_ascii_case("Flashforge") {
+            return (ThumbnailFormat::Png, vec![(140, 110)]);
+        }
+        if flavor == GcodeFlavor::Klipper {
+            (ThumbnailFormat::Png, vec![(32, 32), (300, 300)])
         } else {
-            &[(48, 48), (200, 200)]
+            (ThumbnailFormat::Png, vec![(200, 200)])
         }
     }
 
+    /// Configured embedded G-code thumbnail resolutions for this printer.
+    pub fn best_thumbnail_sizes(&self) -> &[(u32, u32)] {
+        &self.thumbnail_sizes
+    }
+
     pub fn thumbnail_summary(&self) -> String {
-        self.best_thumbnail_sizes()
+        let sizes = self
+            .best_thumbnail_sizes()
             .iter()
             .map(|(w, h)| format!("{w}×{h}"))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ");
+        format!("{} · {}", self.thumbnail_format.short_label(), sizes)
     }
 
     pub fn display_name(&self) -> String {
@@ -237,12 +418,79 @@ impl PrinterProfile {
                        retr: f32,
                        retr_spd: f32,
                        z_hop: f32| {
+            let bed_shape = if kinematics == Kinematics::Delta {
+                BedShape::Circular
+            } else {
+                BedShape::Rectangular
+            };
+            let extruder_type = if retr >= 3.5 {
+                ExtruderType::Bowden
+            } else {
+                ExtruderType::DirectDrive
+            };
+            let nozzle_type = if (vendor == "Bambu Lab"
+                && (name.contains("X1") || name.contains("H2")))
+                || (vendor == "QIDI" && (name.contains("Plus4") || name.contains("Q1")))
+                || (vendor == "Creality" && (name.contains("K1C") || name.contains("K2")))
+                || (vendor == "Elegoo" && name.contains("Carbon"))
+                || (vendor == "Prusa" && (name.contains("CORE") || name.contains("XL")))
+                || (vendor == "Flashforge" && (name.contains("Pro") || name.contains("Ultra")))
+                || vendor == "Voron"
+                || vendor == "RatRig"
+            {
+                NozzleType::HardenedSteel
+            } else if vendor == "Bambu Lab" {
+                NozzleType::StainlessSteel
+            } else {
+                NozzleType::Brass
+            };
+            let has_auxiliary_fan = (vendor == "Bambu Lab"
+                && (name.contains("X1") || name.contains("P1S") || name.contains("H2")))
+                || (vendor == "Creality" && (name.starts_with("K1") || name.starts_with("K2")))
+                || (vendor == "QIDI")
+                || (vendor == "Elegoo" && (name.contains("Neptune 4") || name.contains("Carbon")))
+                || (vendor == "Anycubic" && name.contains("S1"))
+                || (vendor == "Flashforge" && name.contains("5M Pro"))
+                || (vendor == "Sovol" && name == "SV08");
+            let support_chamber_temp_control = (vendor == "Bambu Lab"
+                && (name == "X1E" || name.starts_with("H2")))
+                || (vendor == "QIDI" && !name.contains("Smart"))
+                || (vendor == "Creality" && (name.contains("K2") || name.contains("Sermoon")))
+                || (vendor == "Flashforge" && name.contains("Guider"))
+                || (vendor == "Raise3D" && name.contains("Pro3"))
+                || (vendor == "Ultimaker" && name == "S7");
+            let adaptive_bed_mesh = flavor == GcodeFlavor::Klipper;
+            let extruder_count = if vendor == "Prusa" && name.contains("5-Head") {
+                5
+            } else if kinematics == Kinematics::IDEX
+                || (vendor == "Bambu Lab" && name == "H2D")
+                || (vendor == "Flashforge" && name.contains("Creator Pro 2"))
+                || (vendor == "Raise3D" && name.contains("Pro3"))
+                || vendor == "Ultimaker"
+            {
+                2
+            } else {
+                1
+            };
+            let single_extruder_multi_material = extruder_count == 1
+                && (vendor == "Bambu Lab"
+                    || (vendor == "Anycubic" && (name.contains("Kobra 3") || name.contains("S1")))
+                    || (vendor == "Creality" && (name.contains("K2") || name.contains("Hi Combo")))
+                    || (vendor == "Flashforge" && name == "AD5X")
+                    || (vendor == "Prusa"
+                        && (name.contains("MK4") || name.contains("CORE One"))));
+            let (thumb_fmt, thumb_sizes) = Self::default_thumbnail_config(vendor, name, flavor);
+
             list.push(Self {
                 vendor: vendor.to_string(),
                 name: name.to_string(),
                 kinematics,
+                bed_shape,
+                extruder_type,
+                nozzle_type,
                 enclosed,
                 build_volume: Vec3::new(vol.0, vol.1, vol.2),
+                z_offset: 0.0,
                 nozzle_diameter: 0.40,
                 max_nozzle_temp: max_n,
                 max_bed_temp: max_b,
@@ -252,28 +500,83 @@ impl PrinterProfile {
                 retraction_length: retr,
                 retraction_speed: retr_spd,
                 deretraction_speed: retr_spd,
+                retract_restart_extra: 0.0,
+                retract_before_wipe_pct: if extruder_type == ExtruderType::DirectDrive {
+                    0.0
+                } else {
+                    50.0
+                },
+                retract_lift_above: 0.0,
+                retract_length_toolchange: if extruder_count > 1 || single_extruder_multi_material {
+                    10.0
+                } else {
+                    2.0
+                },
                 z_hop,
                 z_hop_type: ZHopType::Auto,
                 wipe_while_retracting: true,
-                wipe_distance: 2.0,
+                wipe_distance: if extruder_type == ExtruderType::DirectDrive {
+                    1.5
+                } else {
+                    2.5
+                },
                 retract_on_layer_change: true,
                 min_travel_before_retract: 1.5,
-                chamber_temp: if enclosed { 45.0 } else { 0.0 },
+                chamber_temp: if support_chamber_temp_control {
+                    55.0
+                } else if enclosed {
+                    40.0
+                } else {
+                    0.0
+                },
+                has_auxiliary_fan,
+                support_chamber_temp_control,
+                support_air_filtration: enclosed,
+                adaptive_bed_mesh,
+                extruder_clearance_radius: if kinematics == Kinematics::Delta {
+                    55.0
+                } else {
+                    65.0
+                },
+                extruder_clearance_height: 36.0,
+                extruder_count,
+                single_extruder_multi_material,
                 max_speed_z: if matches!(kinematics, Kinematics::CoreXY | Kinematics::Delta) {
                     20.0
                 } else {
                     12.0
                 },
-                max_speed_e: 60.0,
-                max_accel_z: 500.0,
+                max_speed_e: if flavor == GcodeFlavor::Klipper || flavor == GcodeFlavor::Bambu {
+                    120.0
+                } else {
+                    60.0
+                },
+                max_accel_z: if matches!(kinematics, Kinematics::CoreXY | Kinematics::Delta) {
+                    500.0
+                } else {
+                    200.0
+                },
                 max_accel_e: 5_000.0,
-                max_jerk_xy: if flavor == GcodeFlavor::Klipper { 9.0 } else { 8.0 },
+                max_accel_extruding: accel,
+                max_accel_retracting: accel.min(5_000.0),
+                max_accel_travel: accel,
+                max_jerk_xy: if flavor == GcodeFlavor::Klipper {
+                    9.0
+                } else {
+                    7.0
+                },
                 max_jerk_z: 0.4,
+                max_jerk_e: 3.0,
+                max_junction_deviation: 0.01,
                 min_layer_height: 0.08,
                 max_layer_height: 0.28,
-                use_relative_e: true,
+                use_relative_e: flavor != GcodeFlavor::Marlin,
                 use_firmware_retraction: false,
+                emit_machine_limits_to_gcode: flavor == GcodeFlavor::Marlin,
+                disable_m73: false,
                 emit_thumbnails: true,
+                thumbnail_format: thumb_fmt,
+                thumbnail_sizes: thumb_sizes,
                 machine_start_gcode: Self::default_start_gcode(flavor),
                 machine_end_gcode: Self::default_end_gcode(flavor),
                 before_layer_change_gcode: ";BEFORE_LAYER_CHANGE [layer_num] at Z=[layer_z]"
@@ -286,6 +589,12 @@ impl PrinterProfile {
                 } else {
                     "M600".to_string()
                 },
+                tool_change_gcode: if extruder_count > 1 {
+                    "T[next_extruder]".to_string()
+                } else {
+                    String::new()
+                },
+                timelapse_gcode: String::new(),
             });
         };
 
@@ -306,7 +615,7 @@ impl PrinterProfile {
         // Artillery
         add("Artillery", "Genius Pro", Kinematics::BedSlinger, false, (220.0, 220.0, 250.0), 260.0, 110.0, 150.0, 1_500.0, GcodeFlavor::Marlin, 1.2, 35.0, 0.2);
         add("Artillery", "Sidewinder X2", Kinematics::BedSlinger, false, (300.0, 300.0, 400.0), 260.0, 110.0, 150.0, 1_500.0, GcodeFlavor::Marlin, 1.2, 35.0, 0.2);
-        add("Artillery", "Sidewinder X3 Pro", Kinematics::BedSlinger, false, (240.0, 240.0, 260.0), 300.0, 100.0, 300.0, 3_000.0, GcodeFlavor::Marlin, 0.8, 40.0, 0.2);
+        add("Artillery", "Sidewinder X3 Pro", Kinematics::BedSlinger, false, (240.0, 245.0, 260.0), 300.0, 100.0, 300.0, 3_000.0, GcodeFlavor::Marlin, 2.2, 40.0, 0.4);
         add("Artillery", "Sidewinder X4 Plus", Kinematics::BedSlinger, false, (300.0, 300.0, 400.0), 300.0, 100.0, 500.0, 10_000.0, GcodeFlavor::Klipper, 0.8, 40.0, 0.3);
         add("Artillery", "Sidewinder X4 Pro", Kinematics::BedSlinger, false, (240.0, 240.0, 260.0), 300.0, 110.0, 500.0, 10_000.0, GcodeFlavor::Klipper, 0.8, 40.0, 0.3);
 
@@ -754,34 +1063,46 @@ impl FilamentProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InfillPattern {
     Gyroid,
+    Crosshatch,
     Grid,
     Rectilinear,
     Honeycomb,
     Triangles,
     Lines,
     Cubic,
+    AdaptiveCubic,
+    Lightning,
+    Concentric,
 }
 
 impl InfillPattern {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Gyroid,
+        Self::Crosshatch,
         Self::Grid,
         Self::Rectilinear,
         Self::Honeycomb,
         Self::Triangles,
         Self::Lines,
         Self::Cubic,
+        Self::AdaptiveCubic,
+        Self::Lightning,
+        Self::Concentric,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Gyroid => "Gyroid",
+            Self::Crosshatch => "Crosshatch",
             Self::Grid => "Grid",
             Self::Rectilinear => "Rectilinear",
             Self::Honeycomb => "Honeycomb",
             Self::Triangles => "Triangles",
             Self::Lines => "Lines",
             Self::Cubic => "Cubic",
+            Self::AdaptiveCubic => "Adaptive Cubic",
+            Self::Lightning => "Lightning",
+            Self::Concentric => "Concentric",
         }
     }
 }
@@ -879,6 +1200,41 @@ impl SupportType {
             Self::NormalAuto => "Normal (Auto)",
             Self::TreeAuto => "Tree (Auto)",
             Self::TreeOrganic => "Tree (Organic)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportStyle {
+    Default,
+    Grid,
+    Snug,
+    Organic,
+    TreeSlim,
+    TreeStrong,
+    TreeHybrid,
+}
+
+impl SupportStyle {
+    pub const ALL: [Self; 7] = [
+        Self::Default,
+        Self::Grid,
+        Self::Snug,
+        Self::Organic,
+        Self::TreeSlim,
+        Self::TreeStrong,
+        Self::TreeHybrid,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Grid => "Grid",
+            Self::Snug => "Snug",
+            Self::Organic => "Organic",
+            Self::TreeSlim => "Tree Slim",
+            Self::TreeStrong => "Tree Strong",
+            Self::TreeHybrid => "Tree Hybrid",
         }
     }
 }
@@ -993,20 +1349,83 @@ impl FuzzySkinMode {
 
 /// Build plate adhesion type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FuzzySkinNoise {
+    Classic,
+    Perlin,
+    Billow,
+    Ridged,
+}
+
+impl FuzzySkinNoise {
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Perlin, Self::Billow, Self::Ridged];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Perlin => "Perlin",
+            Self::Billow => "Billow",
+            Self::Ridged => "Ridged",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftShieldMode {
+    Disabled,
+    Limited,
+    Enabled,
+}
+
+impl DraftShieldMode {
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::Limited, Self::Enabled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Limited => "Limited (first 10 layers)",
+            Self::Enabled => "Enabled (full height)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CounterboreBridging {
+    None,
+    Bridges,
+    SacrificialLayer,
+}
+
+impl CounterboreBridging {
+    pub const ALL: [Self; 3] = [Self::None, Self::Bridges, Self::SacrificialLayer];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Bridges => "Bridges",
+            Self::SacrificialLayer => "Sacrificial layer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdhesionType {
     None,
     Skirt,
+    AutoBrim,
     Brim,
     BrimInnerOuter,
+    BrimEars,
     Raft,
 }
 
 impl AdhesionType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::None,
         Self::Skirt,
+        Self::AutoBrim,
         Self::Brim,
         Self::BrimInnerOuter,
+        Self::BrimEars,
         Self::Raft,
     ];
 
@@ -1014,8 +1433,10 @@ impl AdhesionType {
         match self {
             Self::None => "None",
             Self::Skirt => "Skirt",
+            Self::AutoBrim => "Auto Brim",
             Self::Brim => "Outer Brim",
             Self::BrimInnerOuter => "Inner & Outer Brim",
+            Self::BrimEars => "Brim Ears (Mouse ears)",
             Self::Raft => "Raft",
         }
     }
@@ -1038,7 +1459,10 @@ pub struct ProcessProfile {
     pub infill_line_width: f32,
     pub solid_infill_line_width: f32,
     pub support_line_width: f32,
+    pub bridge_line_width: f32,
     pub seam_position: SeamPosition,
+    pub staggered_inner_seams: bool,
+    pub seam_gap_pct: f32,
     pub scarf_seam: ScarfSeamMode,
     pub scarf_length: f32,
     pub wall_generator: WallGenerator,
@@ -1056,11 +1480,20 @@ pub struct ProcessProfile {
     pub ironing_flow_pct: f32,
     pub ironing_spacing: f32,
     pub bridge_flow: f32,
+    pub bridge_density_pct: f32,
+    pub bridge_angle_deg: f32,
     pub thick_bridges: bool,
+    pub counterbore_hole_bridging: CounterboreBridging,
+    pub first_layer_flow_ratio: f32,
+    pub top_solid_infill_flow_ratio: f32,
+    pub bottom_solid_infill_flow_ratio: f32,
+    pub avoid_crossing_wall: bool,
+    pub avoid_crossing_wall_max_detour: f32,
 
     // --- Strength ---
     pub wall_loops: usize,
     pub alternate_extra_wall: bool,
+    pub ensure_vertical_shell_thickness: bool,
     pub detect_thin_wall: bool,
     pub only_one_wall_top: bool,
     pub detect_overhang_wall: bool,
@@ -1083,11 +1516,14 @@ pub struct ProcessProfile {
     pub outer_wall_speed: f32,
     pub inner_wall_speed: f32,
     pub small_perimeter_speed_pct: f32,
+    pub small_perimeter_threshold: f32,
     pub infill_speed: f32,
     pub solid_infill_speed: f32,
     pub top_surface_speed: f32,
     pub gap_infill_speed: f32,
     pub bridge_speed: f32,
+    pub internal_bridge_speed: f32,
+    pub enable_overhang_speed: bool,
     pub overhang_speed_10_25: f32,
     pub overhang_speed_25_50: f32,
     pub overhang_speed_50_75: f32,
@@ -1098,29 +1534,49 @@ pub struct ProcessProfile {
     pub normal_accel: f32,
     pub outer_wall_accel: f32,
     pub inner_wall_accel: f32,
+    pub sparse_infill_accel: f32,
+    pub bridge_accel: f32,
     pub first_layer_accel: f32,
     pub top_surface_accel: f32,
     pub travel_accel: f32,
+    pub accel_to_decel_enable: bool,
+    pub accel_to_decel_factor: f32,
+    pub extrusion_rate_smoothing: f32,
     pub xy_jerk: f32,
+    pub outer_wall_jerk: f32,
+    pub inner_wall_jerk: f32,
+    pub infill_jerk: f32,
+    pub top_surface_jerk: f32,
+    pub travel_jerk: f32,
 
     // --- Support ---
     pub enable_support: bool,
     pub support_type: SupportType,
+    pub support_style: SupportStyle,
     pub support_pattern: SupportPattern,
+    pub support_base_pattern_spacing: f32,
     pub overhang_threshold_deg: f32,
     pub support_on_build_plate_only: bool,
+    pub support_critical_regions_only: bool,
+    pub support_threshold_overlap_pct: f32,
     pub remove_small_overhangs: bool,
     pub dont_support_bridges: bool,
+    pub max_bridge_length: f32,
     pub support_density: f32,
     pub support_wall_loops: usize,
     pub support_top_z_distance: f32,
     pub support_bottom_z_distance: f32,
     pub support_interface_layers: usize,
+    pub support_interface_bottom_layers: usize,
     pub support_interface_spacing: f32,
     pub support_xy_distance: f32,
     pub tree_branch_angle: f32,
     pub tree_branch_diameter: f32,
+    pub tree_branch_diameter_angle: f32,
+    pub tree_branch_distance: f32,
     pub tree_tip_diameter: f32,
+    pub tree_support_auto_brim: bool,
+    pub tree_support_brim_width: f32,
 
     // --- Cooling ---
     pub min_fan_speed_pct: f32,
@@ -1134,21 +1590,43 @@ pub struct ProcessProfile {
     pub min_layer_time_s: f32,
     pub min_print_speed: f32,
 
+    // --- Multimaterial ---
+    pub prime_tower: bool,
+    pub prime_tower_width: f32,
+    pub prime_volume: f32,
+    pub wipe_tower_x: f32,
+    pub wipe_tower_y: f32,
+    pub wipe_tower_brim_width: f32,
+    pub wipe_tower_no_sparse_layers: bool,
+    pub support_filament: usize,
+    pub support_interface_filament: usize,
+    pub flush_into_infill: bool,
+    pub flush_into_support: bool,
+    pub ooze_prevention: bool,
+    pub standby_temperature_delta: f32,
+
     // --- Others / Adhesion / Special Modes ---
     pub adhesion: AdhesionType,
     pub skirt_loops: usize,
+    pub skirt_height: usize,
     pub skirt_distance: f32,
+    pub draft_shield: DraftShieldMode,
     pub brim_width: f32,
     pub brim_object_gap: f32,
+    pub brim_ears_max_angle: f32,
+    pub brim_ears_detection_length: f32,
     pub raft_layers: usize,
     pub raft_contact_z: f32,
     pub print_sequence: PrintSequence,
     pub spiral_vase_mode: bool,
     pub fuzzy_skin: FuzzySkinMode,
+    pub fuzzy_skin_first_layer: bool,
+    pub fuzzy_skin_noise_type: FuzzySkinNoise,
     pub fuzzy_skin_thickness: f32,
     pub fuzzy_skin_point_dist: f32,
-    pub prime_tower: bool,
+    pub reduce_infill_retraction: bool,
     pub exclude_objects: bool,
+    pub filename_format: String,
 }
 
 impl ProcessProfile {
@@ -1167,7 +1645,10 @@ impl ProcessProfile {
             infill_line_width: (lw + 0.03).min(0.60),
             solid_infill_line_width: lw,
             support_line_width: outer_lw,
+            bridge_line_width: outer_lw,
             seam_position: SeamPosition::Aligned,
+            staggered_inner_seams: false,
+            seam_gap_pct: 10.0,
             scarf_seam: ScarfSeamMode::Contour,
             scarf_length: 10.0,
             wall_generator: WallGenerator::Arachne,
@@ -1175,7 +1656,7 @@ impl ProcessProfile {
             precise_wall: true,
             precise_z_height: true,
             resolution_mm: 0.012,
-            arc_fitting: true,
+            arc_fitting: false,
             elephant_foot_compensation: 0.15,
             xy_contour_compensation: 0.0,
             xy_hole_compensation: 0.0,
@@ -1185,10 +1666,19 @@ impl ProcessProfile {
             ironing_flow_pct: 10.0,
             ironing_spacing: 0.15,
             bridge_flow: 0.95,
+            bridge_density_pct: 100.0,
+            bridge_angle_deg: 0.0,
             thick_bridges: false,
+            counterbore_hole_bridging: CounterboreBridging::None,
+            first_layer_flow_ratio: 1.0,
+            top_solid_infill_flow_ratio: 1.0,
+            bottom_solid_infill_flow_ratio: 1.0,
+            avoid_crossing_wall: false,
+            avoid_crossing_wall_max_detour: 0.0,
             // Strength
             wall_loops: 3,
             alternate_extra_wall: false,
+            ensure_vertical_shell_thickness: true,
             detect_thin_wall: true,
             only_one_wall_top: true,
             detect_overhang_wall: true,
@@ -1210,11 +1700,14 @@ impl ProcessProfile {
             outer_wall_speed: 150.0,
             inner_wall_speed: 250.0,
             small_perimeter_speed_pct: 50.0,
+            small_perimeter_threshold: 6.5,
             infill_speed: 270.0,
             solid_infill_speed: 220.0,
             top_surface_speed: 120.0,
             gap_infill_speed: 180.0,
             bridge_speed: 45.0,
+            internal_bridge_speed: 65.0,
+            enable_overhang_speed: true,
             overhang_speed_10_25: 60.0,
             overhang_speed_25_50: 40.0,
             overhang_speed_50_75: 25.0,
@@ -1225,28 +1718,48 @@ impl ProcessProfile {
             normal_accel: 8_000.0,
             outer_wall_accel: 4_500.0,
             inner_wall_accel: 6_500.0,
+            sparse_infill_accel: 8_000.0,
+            bridge_accel: 2_000.0,
             first_layer_accel: 500.0,
             top_surface_accel: 2_000.0,
             travel_accel: 10_000.0,
+            accel_to_decel_enable: true,
+            accel_to_decel_factor: 50.0,
+            extrusion_rate_smoothing: 0.0,
             xy_jerk: 9.0,
-            // Support (Best easy-peel Tree Auto defaults!)
+            outer_wall_jerk: 7.0,
+            inner_wall_jerk: 9.0,
+            infill_jerk: 12.0,
+            top_surface_jerk: 7.0,
+            travel_jerk: 12.0,
+            // Support (OrcaSlicer-matched Tree Auto defaults)
             enable_support: true,
             support_type: SupportType::TreeAuto,
+            support_style: SupportStyle::Default,
             support_pattern: SupportPattern::Rectilinear,
-            overhang_threshold_deg: 40.0,
+            support_base_pattern_spacing: 2.5,
+            overhang_threshold_deg: 30.0,
             support_on_build_plate_only: true,
+            support_critical_regions_only: true,
+            support_threshold_overlap_pct: 50.0,
             remove_small_overhangs: true,
             dont_support_bridges: true,
+            max_bridge_length: 10.0,
             support_density: 15.0,
             support_wall_loops: 1,
             support_top_z_distance: 0.20,
             support_bottom_z_distance: 0.20,
-            support_interface_layers: 2,
+            support_interface_layers: 3,
+            support_interface_bottom_layers: 2,
             support_interface_spacing: 0.50,
-            support_xy_distance: 0.40,
-            tree_branch_angle: 45.0,
-            tree_branch_diameter: 6.0,
-            tree_tip_diameter: 1.6,
+            support_xy_distance: 0.35,
+            tree_branch_angle: 40.0,
+            tree_branch_diameter: 5.0,
+            tree_branch_diameter_angle: 5.0,
+            tree_branch_distance: 5.0,
+            tree_tip_diameter: 0.8,
+            tree_support_auto_brim: true,
+            tree_support_brim_width: 3.0,
             // Cooling
             min_fan_speed_pct: 80.0,
             max_fan_speed_pct: 100.0,
@@ -1258,21 +1771,42 @@ impl ProcessProfile {
             slow_down_for_cooling: true,
             min_layer_time_s: 6.0,
             min_print_speed: 15.0,
+            // Multimaterial
+            prime_tower: false,
+            prime_tower_width: 35.0,
+            prime_volume: 45.0,
+            wipe_tower_x: 80.0,
+            wipe_tower_y: 80.0,
+            wipe_tower_brim_width: 3.0,
+            wipe_tower_no_sparse_layers: false,
+            support_filament: 0,
+            support_interface_filament: 0,
+            flush_into_infill: false,
+            flush_into_support: true,
+            ooze_prevention: false,
+            standby_temperature_delta: -5.0,
             // Others
             adhesion: AdhesionType::Skirt,
             skirt_loops: 2,
+            skirt_height: 1,
             skirt_distance: 4.0,
+            draft_shield: DraftShieldMode::Disabled,
             brim_width: 5.0,
             brim_object_gap: 0.15,
+            brim_ears_max_angle: 125.0,
+            brim_ears_detection_length: 1.0,
             raft_layers: 0,
             raft_contact_z: 0.15,
             print_sequence: PrintSequence::ByLayer,
             spiral_vase_mode: false,
             fuzzy_skin: FuzzySkinMode::None,
+            fuzzy_skin_first_layer: false,
+            fuzzy_skin_noise_type: FuzzySkinNoise::Classic,
             fuzzy_skin_thickness: 0.30,
             fuzzy_skin_point_dist: 0.80,
-            prime_tower: false,
+            reduce_infill_retraction: true,
             exclude_objects: true,
+            filename_format: "{plate}_{time}_{material}.gcode".to_string(),
         }
     }
 
@@ -1403,5 +1937,40 @@ mod tests {
         assert!(!modified.differs_from(&original));
         modified.nozzle_temp += 10.0;
         assert!(modified.differs_from(&original));
+    }
+
+    #[test]
+    fn printer_hardware_defaults_match_real_machines() {
+        let printers = PrinterProfile::presets();
+        for p in &printers {
+            assert!(p.extruder_count >= 1, "{} extruder_count >= 1", p.display_name());
+            assert!(p.max_accel_extruding > 0.0, "{} max_accel_extruding > 0", p.display_name());
+            assert!(p.max_accel_retracting > 0.0, "{} max_accel_retracting > 0", p.display_name());
+            assert!(p.max_accel_travel > 0.0, "{} max_accel_travel > 0", p.display_name());
+            assert!(p.extruder_clearance_radius > 0.0 && p.extruder_clearance_height > 0.0);
+        }
+
+        let flsun = PrinterProfile::default_for("Flsun", "V400").expect("Flsun V400");
+        assert_eq!(flsun.bed_shape, BedShape::Circular);
+        assert!(flsun.adaptive_bed_mesh);
+
+        let x1c = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").expect("Bambu X1-Carbon");
+        assert_eq!(x1c.nozzle_type, NozzleType::HardenedSteel);
+        assert!(x1c.has_auxiliary_fan);
+        assert!(x1c.single_extruder_multi_material);
+
+        let xl5 = PrinterProfile::default_for("Prusa", "XL 5-Head").expect("Prusa XL 5-Head");
+        assert_eq!(xl5.extruder_count, 5);
+        assert_eq!(xl5.nozzle_type, NozzleType::HardenedSteel);
+
+        let qidi = PrinterProfile::default_for("QIDI", "Plus4").expect("QIDI Plus4");
+        assert!(qidi.support_chamber_temp_control);
+        assert!(qidi.chamber_temp >= 55.0);
+        assert!(qidi.adaptive_bed_mesh);
+
+        let x3 = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").expect("X3 Pro");
+        assert_eq!(x3.nozzle_type, NozzleType::Brass);
+        assert_eq!(x3.extruder_type, ExtruderType::DirectDrive);
+        assert!(x3.emit_machine_limits_to_gcode);
     }
 }

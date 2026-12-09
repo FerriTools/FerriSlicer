@@ -10,7 +10,7 @@ use rayon::prelude::*;
 
 use crate::icons::{draw_icon, Icon};
 use crate::mesh::{Bounds, SceneObject, Vec3};
-use crate::slicer::{FeatureKind, SliceResult};
+use crate::slicer::{FeatureKind, SliceResult, FEATURE_COUNT};
 use crate::theme::{ThemeTokens, ViewportTheme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +211,7 @@ pub struct ViewportSettings {
     pub show_build_cage: bool,
     pub viewport_theme: ViewportTheme,
     pub preview_scheme: PreviewColorScheme,
-    pub feature_visible: [bool; 8],
+    pub feature_visible: [bool; FEATURE_COUNT],
     pub current_layer: usize,
     pub current_move_frac: f32,
     pub playing: bool,
@@ -230,7 +230,9 @@ impl Default for ViewportSettings {
             show_build_cage: false,
             viewport_theme: ViewportTheme::FollowUi,
             preview_scheme: PreviewColorScheme::LineType,
-            feature_visible: [true, true, true, true, true, true, true, false],
+            feature_visible: [
+                true, true, true, true, true, true, true, true, true, true, false,
+            ],
             current_layer: 0,
             current_move_frac: 1.0,
             playing: false,
@@ -328,7 +330,7 @@ pub fn render_viewport(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "Click 'Slice Plate' to generate 3D toolpaths",
-                FontId::proportional(14.0),
+                FontId::proportional(15.5),
                 tokens.vp_hud_muted,
             );
         }
@@ -608,7 +610,7 @@ fn draw_build_plate(
     if vp.show_rulers {
         let tick_major_stroke = Stroke::new(1.2_f32, tokens.vp_hud_text);
         let tick_minor_stroke = Stroke::new(0.8_f32, tokens.vp_grid_major);
-        let ruler_font = FontId::monospace(9.0);
+        let ruler_font = FontId::monospace(10.5);
 
         // Left & Right Y rulers (0 .. plate_size.y)
         let mut mm_y = 0.0_f32;
@@ -727,7 +729,7 @@ fn draw_build_plate(
             camera.project(origin.add(dir), rect),
         ) {
             painter.line_segment([a, b], Stroke::new(1.8_f32, color));
-            painter.text(b + vec2(4.0, -4.0), Align2::LEFT_CENTER, label, FontId::monospace(10.0), color);
+            painter.text(b + vec2(4.0, -4.0), Align2::LEFT_CENTER, label, FontId::monospace(11.5), color);
         }
     }
 }
@@ -1198,7 +1200,7 @@ fn draw_selection_bbox(
             top_pt,
             Align2::CENTER_CENTER,
             label,
-            FontId::monospace(10.5),
+            FontId::monospace(12.0),
             tokens.vp_hud_text,
         );
     }
@@ -1587,18 +1589,8 @@ fn draw_sliced_toolpaths(
     }
 }
 
-fn is_feature_visible(k: FeatureKind, vis: &[bool; 8]) -> bool {
-    let idx = match k {
-        FeatureKind::OuterWall => 0,
-        FeatureKind::InnerWall => 1,
-        FeatureKind::SparseInfill => 2,
-        FeatureKind::SolidInfill => 3,
-        FeatureKind::TopSurface => 4,
-        FeatureKind::SkirtBrim => 5,
-        FeatureKind::Support => 6,
-        FeatureKind::Travel => 7,
-    };
-    vis[idx]
+fn is_feature_visible(k: FeatureKind, vis: &[bool; FEATURE_COUNT]) -> bool {
+    vis[k.index()]
 }
 
 fn segment_color(
@@ -1666,7 +1658,7 @@ fn draw_axis_view_widget(
         let tip = pos2(center.x + sx, center.y + sy);
         painter.line_segment([center, tip], Stroke::new(2.0_f32, color));
         painter.circle_filled(tip, 6.0, color);
-        painter.text(tip, Align2::CENTER_CENTER, lbl, FontId::monospace(8.5), Color32::WHITE);
+        painter.text(tip, Align2::CENTER_CENTER, lbl, FontId::monospace(10.0), Color32::WHITE);
     }
     painter.circle_filled(center, 2.5, tokens.vp_hud_text);
 
@@ -1765,7 +1757,7 @@ fn draw_bottom_nav_bar(
 fn nav_pill_btn(ui: &mut Ui, label: &str, active: bool, tokens: &ThemeTokens) -> bool {
     let btn = egui::Button::new(
         egui::RichText::new(label)
-            .size(11.0)
+            .size(12.5)
             .color(if active {
                 tokens.accent_text
             } else {
@@ -1818,14 +1810,14 @@ fn draw_telemetry_hud(
             pos2(x, y),
             Align2::LEFT_TOP,
             title,
-            FontId::monospace(9.5),
+            FontId::monospace(11.0),
             tokens.success,
         );
         painter.text(
             pos2(hud_rect.right() - 12.0, y),
             Align2::RIGHT_TOP,
             format!("{:.1} ms ({}T)", s.slice_duration_ms, s.threads_used),
-            FontId::monospace(9.5),
+            FontId::monospace(11.0),
             tokens.accent,
         );
         y += 18.0;
@@ -1834,14 +1826,14 @@ fn draw_telemetry_hud(
             pos2(x, y),
             Align2::LEFT_TOP,
             SliceResult::format_duration(s.total_time_s),
-            FontId::proportional(17.5),
+            FontId::proportional(19.0),
             tokens.vp_hud_text,
         );
         painter.text(
             pos2(hud_rect.right() - 12.0, y + 4.0),
             Align2::RIGHT_TOP,
             format!("{} layers", s.layers.len()),
-            FontId::monospace(10.5),
+            FontId::monospace(12.0),
             tokens.vp_hud_muted,
         );
         y += 27.0;
@@ -1860,7 +1852,7 @@ fn draw_telemetry_hud(
                 s.total_filament_g,
                 s.total_filament_mm / 1000.0
             ),
-            FontId::proportional(11.0),
+            FontId::proportional(12.5),
             tokens.vp_hud_text,
         );
         y += 16.0;
@@ -1871,7 +1863,7 @@ fn draw_telemetry_hud(
                 "Cost: ${:.2}  •  Peak {:.1} mm³/s",
                 s.estimated_cost, s.peak_flow_mm3_s
             ),
-            FontId::proportional(10.5),
+            FontId::proportional(12.0),
             tokens.vp_hud_muted,
         );
     } else {
@@ -1880,7 +1872,7 @@ fn draw_telemetry_hud(
             pos2(x, y),
             Align2::LEFT_TOP,
             "BUILD PLATE",
-            FontId::monospace(9.5),
+            FontId::monospace(11.0),
             tokens.accent,
         );
         y += 17.0;
@@ -1888,7 +1880,7 @@ fn draw_telemetry_hud(
             pos2(x, y),
             Align2::LEFT_TOP,
             format!("{} objects  •  {} tris", objects.len(), total_tris),
-            FontId::proportional(12.0),
+            FontId::proportional(13.5),
             tokens.vp_hud_text,
         );
     }
@@ -1927,14 +1919,14 @@ fn draw_preview_layer_scrubber(
             pos2(panel_rect.center().x, panel_rect.top() + 14.0),
             Align2::CENTER_CENTER,
             format!("L{}", vp.current_layer + 1),
-            FontId::monospace(11.0),
+            FontId::monospace(12.5),
             tokens.accent,
         );
         painter.text(
             pos2(panel_rect.center().x, panel_rect.top() + 28.0),
             Align2::CENTER_CENTER,
             format!("{active_z:.1}m"),
-            FontId::monospace(9.0),
+            FontId::monospace(10.5),
             tokens.vp_hud_muted,
         );
     }
@@ -2128,15 +2120,17 @@ pub fn render_plate_gcode_thumbnails(
     };
 
     let mut out = Vec::new();
+    let is_colpic = matches!(
+        printer.thumbnail_format,
+        crate::profiles::ThumbnailFormat::ColPic
+    );
+    let (bg_top, bg_bot) = if is_colpic {
+        ([0, 0, 0], [0, 0, 0])
+    } else {
+        ([20, 26, 38], [30, 38, 54])
+    };
     for &(w, h) in printer.best_thumbnail_sizes() {
-        let img = render_mesh_thumbnail(
-            &mesh,
-            w as usize,
-            h as usize,
-            color,
-            [20, 26, 38],
-            [30, 38, 54],
-        );
+        let img = render_mesh_thumbnail(&mesh, w as usize, h as usize, color, bg_top, bg_bot);
         let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
         for c in &img.pixels {
             rgba.extend_from_slice(&c.to_srgba_unmultiplied());
@@ -2146,6 +2140,7 @@ pub fn render_plate_gcode_thumbnails(
                 width: w,
                 height: h,
                 png_bytes,
+                rgba,
             });
         }
     }

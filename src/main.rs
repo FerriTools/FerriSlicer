@@ -1,12 +1,3 @@
-mod icons;
-mod mesh;
-mod profiles;
-mod slicer;
-mod support;
-mod theme;
-mod ui;
-mod viewport;
-
 use std::env;
 use std::fs::File;
 use std::io::BufWriter;
@@ -14,12 +5,12 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 
-use mesh::{load_mesh_file, SceneObject, Transform};
-use profiles::{CalibrationHook, FilamentProfile, PrinterProfile, ProcessProfile};
-use slicer::{generate_full_gcode_with_thumbnails, slice_plate, SliceResult};
-use theme::UiTheme;
-use ui::{FerriSlicerApp, LaunchConfig, WorkspaceMode};
-use viewport::render_plate_gcode_thumbnails;
+use ferrislicer::mesh::{load_mesh_file, SceneObject, Transform};
+use ferrislicer::profiles::{CalibrationHook, FilamentProfile, PrinterProfile, ProcessProfile};
+use ferrislicer::slicer::{generate_full_gcode_with_thumbnails, slice_plate, SliceResult};
+use ferrislicer::theme::UiTheme;
+use ferrislicer::ui::{FerriSlicerApp, LaunchConfig, WorkspaceMode};
+use ferrislicer::viewport::render_plate_gcode_thumbnails;
 
 const VERSION: &str = "0.0.1";
 const APP_ID: &str = "io.ferrislicer.app";
@@ -293,11 +284,17 @@ fn main() {
                 }
                 i += 2;
             }
+            "--printer-settings" => {
+                config.open_printer_settings = true;
+                config.start_on_home = false;
+                i += 1;
+            }
             "--theme" => {
                 if let Some(t) = args.get(i + 1) {
                     config.initial_theme = match t.to_ascii_lowercase().as_str() {
                         "light" => UiTheme::SolidLight,
-                        _ => UiTheme::SolidDark,
+                        "solid" | "blue" => UiTheme::SolidDark,
+                        _ => UiTheme::ForgeDark,
                     };
                 }
                 i += 2;

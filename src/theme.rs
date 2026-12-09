@@ -4,6 +4,7 @@ use egui::{Color32, Context, CornerRadius, Margin, Stroke, Style, Visuals};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTheme {
     SolidDark,
+    ForgeDark,
     SolidLight,
 }
 
@@ -11,13 +12,18 @@ impl UiTheme {
     pub fn label(self) -> &'static str {
         match self {
             Self::SolidDark => "Solid Dark",
+            Self::ForgeDark => "Forge Dark (Orange)",
             Self::SolidLight => "Solid Light",
         }
     }
 
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::SolidDark | Self::ForgeDark)
+    }
+
     pub fn toggle(self) -> Self {
         match self {
-            Self::SolidDark => Self::SolidLight,
+            Self::SolidDark | Self::ForgeDark => Self::SolidLight,
             Self::SolidLight => Self::SolidDark,
         }
     }
@@ -131,6 +137,35 @@ impl ThemeTokens {
                 vp_hud_text: Color32::from_rgb(232, 236, 244),
                 vp_hud_muted: Color32::from_rgb(142, 152, 172),
             },
+            UiTheme::ForgeDark => Self {
+                bg_app: Color32::from_rgb(20, 18, 17),
+                bg_panel: Color32::from_rgb(27, 24, 22),
+                bg_header: Color32::from_rgb(33, 29, 27),
+                bg_card: Color32::from_rgb(40, 35, 32),
+                bg_input: Color32::from_rgb(22, 20, 18),
+                bg_hover: Color32::from_rgb(52, 44, 39),
+                bg_active: Color32::from_rgb(66, 52, 43),
+                border_subtle: Color32::from_rgb(54, 46, 42),
+                border_strong: Color32::from_rgb(80, 66, 58),
+                text_primary: Color32::from_rgb(244, 238, 234),
+                text_secondary: Color32::from_rgb(196, 184, 176),
+                text_muted: Color32::from_rgb(138, 126, 118),
+                accent: Color32::from_rgb(232, 106, 51), // #e86a33
+                accent_soft: Color32::from_rgba_unmultiplied(232, 106, 51, 42),
+                accent_text: Color32::from_rgb(255, 250, 247),
+                success: Color32::from_rgb(46, 204, 113),
+                warning: Color32::from_rgb(245, 166, 35),
+                danger: Color32::from_rgb(239, 83, 80),
+                vp_bg_top: Color32::from_rgb(26, 22, 20),
+                vp_bg_bottom: Color32::from_rgb(16, 14, 13),
+                vp_plate_fill: Color32::from_rgb(34, 29, 27),
+                vp_plate_border: Color32::from_rgb(112, 84, 68),
+                vp_grid_minor: Color32::from_rgba_unmultiplied(166, 134, 116, 26),
+                vp_grid_major: Color32::from_rgba_unmultiplied(204, 152, 124, 62),
+                vp_hud_bg: Color32::from_rgba_unmultiplied(26, 22, 20, 228),
+                vp_hud_text: Color32::from_rgb(244, 238, 234),
+                vp_hud_muted: Color32::from_rgb(164, 148, 138),
+            },
             UiTheme::SolidLight => Self {
                 bg_app: Color32::from_rgb(236, 239, 244),
                 bg_panel: Color32::from_rgb(245, 247, 250),
@@ -165,14 +200,15 @@ impl ThemeTokens {
         // Apply decoupled viewport overrides if selected.
         let resolved_vp = match vp {
             ViewportTheme::FollowUi => match ui {
-                UiTheme::SolidDark => ViewportTheme::StudioDark,
+                UiTheme::SolidDark | UiTheme::ForgeDark => ViewportTheme::FollowUi,
                 UiTheme::SolidLight => ViewportTheme::DraftingLight,
             },
             other => other,
         };
 
         match resolved_vp {
-            ViewportTheme::StudioDark | ViewportTheme::FollowUi => {
+            ViewportTheme::FollowUi => {}
+            ViewportTheme::StudioDark => {
                 t.vp_bg_top = Color32::from_rgb(24, 27, 35);
                 t.vp_bg_bottom = Color32::from_rgb(15, 17, 23);
                 t.vp_plate_fill = Color32::from_rgb(31, 35, 45);
@@ -210,9 +246,10 @@ impl ThemeTokens {
     }
 
     pub fn apply_to_egui(&self, ctx: &Context, ui_theme: UiTheme) {
-        let mut visuals = match ui_theme {
-            UiTheme::SolidDark => Visuals::dark(),
-            UiTheme::SolidLight => Visuals::light(),
+        let mut visuals = if ui_theme.is_dark() {
+            Visuals::dark()
+        } else {
+            Visuals::light()
         };
 
         visuals.panel_fill = self.bg_panel;
@@ -261,8 +298,31 @@ impl ThemeTokens {
             visuals,
             ..Default::default()
         };
-        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.text_styles = [
+            (
+                egui::TextStyle::Small,
+                egui::FontId::proportional(11.5),
+            ),
+            (
+                egui::TextStyle::Body,
+                egui::FontId::proportional(13.5),
+            ),
+            (
+                egui::TextStyle::Button,
+                egui::FontId::proportional(13.0),
+            ),
+            (
+                egui::TextStyle::Monospace,
+                egui::FontId::monospace(12.5),
+            ),
+            (
+                egui::TextStyle::Heading,
+                egui::FontId::proportional(19.0),
+            ),
+        ]
+        .into();
+        style.spacing.item_spacing = egui::vec2(6.0, 5.5);
+        style.spacing.button_padding = egui::vec2(8.0, 4.5);
         style.spacing.window_margin = Margin::same(10);
         style.spacing.indent = 14.0;
         style.spacing.slider_width = 110.0;
