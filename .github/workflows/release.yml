@@ -129,6 +129,7 @@ jobs:
           Architecture: amd64
           Depends: libc6, libgcc-s1, libgtk-3-0, libxkbcommon0, libwayland-client0, libgl1
           Maintainer: FerriSlicer Contributors
+          Homepage: https://github.com/FerriTools/FerriSlicer
           Description: Fast, memory-safe Rust 3D printing slicer
            FerriSlicer is a parallel multi-threaded 3D slicer built in pure Rust
            with organic tree supports, 114 printer profiles, and 155 materials.
@@ -148,7 +149,7 @@ jobs:
           Release:        1%{?dist}
           Summary:        Fast, memory-safe Rust 3D printing slicer
           License:        MIT
-          URL:            https://github.com/ferrislicer/ferrislicer
+          URL:            https://github.com/FerriTools/FerriSlicer
 
           %description
           FerriSlicer is a parallel multi-threaded 3D printing slicer written in pure Rust.
@@ -188,7 +189,7 @@ jobs:
           pkgbase = ferrislicer
           pkgver = ${VERSION}-1
           pkgdesc = Fast, memory-safe Rust 3D printing slicer
-          url = https://github.com/ferrislicer/ferrislicer
+          url = https://github.com/FerriTools/FerriSlicer
           builddate = ${BUILD_DATE}
           packager = FerriSlicer CI
           size = ${PKG_SIZE}

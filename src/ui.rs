@@ -5643,6 +5643,20 @@ impl FerriSlicerApp {
                             .size(10.5)
                             .color(tokens.text_secondary),
                         );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Repository:")
+                                    .size(10.5)
+                                    .color(tokens.text_muted),
+                            );
+                            ui.hyperlink_to(
+                                RichText::new("github.com/FerriTools/FerriSlicer")
+                                    .size(10.5)
+                                    .color(tokens.accent),
+                                "https://github.com/FerriTools/FerriSlicer",
+                            );
+                        });
                     });
 
                 ui.add_space(10.0);
