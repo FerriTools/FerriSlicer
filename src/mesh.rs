@@ -884,7 +884,10 @@ fn load_3mf(path: &Path) -> Result<Mesh, MeshError> {
         let mut entry = archive
             .by_index(i)
             .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
-        let name = entry.name().to_ascii_lowercase();
+        let name = entry
+            .name()
+            .map_err(|e| MeshError::Invalid3mf(e.to_string()))?
+            .to_ascii_lowercase();
         if name.ends_with(".model") {
             let mut content = String::new();
             entry.read_to_string(&mut content)?;
@@ -907,28 +910,28 @@ fn load_3mf(path: &Path) -> Result<Mesh, MeshError> {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                     let tag = e.local_name();
-                    if tag.as_ref() == b"mesh" {
+                    if tag.as_ref() == "mesh" {
                         verts.clear();
-                    } else if tag.as_ref() == b"vertex" {
+                    } else if tag.as_ref() == "vertex" {
                         let (mut x, mut y, mut z) = (0.0_f32, 0.0_f32, 0.0_f32);
                         for attr in e.attributes().flatten() {
-                            let val = String::from_utf8_lossy(&attr.value);
+                            let val = attr.value.as_ref();
                             match attr.key.as_ref() {
-                                b"x" => x = val.parse().unwrap_or(0.0),
-                                b"y" => y = val.parse().unwrap_or(0.0),
-                                b"z" => z = val.parse().unwrap_or(0.0),
+                                "x" => x = val.parse().unwrap_or(0.0),
+                                "y" => y = val.parse().unwrap_or(0.0),
+                                "z" => z = val.parse().unwrap_or(0.0),
                                 _ => {}
                             }
                         }
                         verts.push(Vec3::new(x, y, z));
-                    } else if tag.as_ref() == b"triangle" {
+                    } else if tag.as_ref() == "triangle" {
                         let (mut v1, mut v2, mut v3) = (0usize, 0usize, 0usize);
                         for attr in e.attributes().flatten() {
-                            let val = String::from_utf8_lossy(&attr.value);
+                            let val = attr.value.as_ref();
                             match attr.key.as_ref() {
-                                b"v1" => v1 = val.parse().unwrap_or(0),
-                                b"v2" => v2 = val.parse().unwrap_or(0),
-                                b"v3" => v3 = val.parse().unwrap_or(0),
+                                "v1" => v1 = val.parse().unwrap_or(0),
+                                "v2" => v2 = val.parse().unwrap_or(0),
+                                "v3" => v3 = val.parse().unwrap_or(0),
                                 _ => {}
                             }
                         }
