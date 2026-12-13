@@ -1338,16 +1338,32 @@ pub enum SupportType {
     NormalAuto,
     TreeAuto,
     TreeOrganic,
+    NormalManual,
+    TreeManual,
 }
 
 impl SupportType {
-    pub const ALL: [Self; 3] = [Self::NormalAuto, Self::TreeAuto, Self::TreeOrganic];
+    pub const ALL: [Self; 5] = [
+        Self::NormalAuto,
+        Self::TreeAuto,
+        Self::TreeOrganic,
+        Self::NormalManual,
+        Self::TreeManual,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::NormalAuto => "Normal (Auto)",
             Self::TreeAuto => "Tree (Auto)",
             Self::TreeOrganic => "Tree (Organic)",
+            Self::NormalManual => "Normal (Manual)",
+            Self::TreeManual => "Tree (Manual)",
         }
+    }
+    pub fn is_tree(self) -> bool {
+        matches!(self, Self::TreeAuto | Self::TreeOrganic | Self::TreeManual)
+    }
+    pub fn is_manual(self) -> bool {
+        matches!(self, Self::NormalManual | Self::TreeManual)
     }
 }
 
@@ -1390,16 +1406,76 @@ impl SupportStyle {
 pub enum SupportPattern {
     Rectilinear,
     RectilinearGrid,
+    Honeycomb,
+    Lightning,
     Hollow,
 }
 
 impl SupportPattern {
-    pub const ALL: [Self; 3] = [Self::Rectilinear, Self::RectilinearGrid, Self::Hollow];
+    pub const ALL: [Self; 5] = [
+        Self::Rectilinear,
+        Self::RectilinearGrid,
+        Self::Honeycomb,
+        Self::Lightning,
+        Self::Hollow,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Rectilinear => "Rectilinear",
-            Self::RectilinearGrid => "Grid",
+            Self::RectilinearGrid => "Rectilinear Grid",
+            Self::Honeycomb => "Honeycomb",
+            Self::Lightning => "Lightning",
             Self::Hollow => "Hollow",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportInterfacePattern {
+    Auto,
+    Rectilinear,
+    Concentric,
+    RectilinearInterlaced,
+    Grid,
+}
+
+impl SupportInterfacePattern {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Rectilinear,
+        Self::Concentric,
+        Self::RectilinearInterlaced,
+        Self::Grid,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Rectilinear => "Rectilinear",
+            Self::Concentric => "Concentric",
+            Self::RectilinearInterlaced => "Rectilinear Interlaced",
+            Self::Grid => "Grid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SupportIroningPattern {
+    Rectilinear,
+    Concentric,
+    RectilinearInterlaced,
+}
+
+impl SupportIroningPattern {
+    pub const ALL: [Self; 3] = [
+        Self::Rectilinear,
+        Self::Concentric,
+        Self::RectilinearInterlaced,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectilinear => "Rectilinear",
+            Self::Concentric => "Concentric",
+            Self::RectilinearInterlaced => "Rectilinear Interlaced",
         }
     }
 }
@@ -1441,6 +1517,22 @@ impl IroningType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IroningPattern {
+    Rectilinear,
+    Concentric,
+}
+
+impl IroningPattern {
+    pub const ALL: [Self; 2] = [Self::Rectilinear, Self::Concentric];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectilinear => "Rectilinear",
+            Self::Concentric => "Concentric",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZHopType {
     Auto,
     Normal,
@@ -1464,6 +1556,86 @@ impl ZHopType {
 pub enum PrintSequence {
     ByLayer,
     ByObject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SkirtType {
+    Combined,
+    PerObject,
+}
+
+impl SkirtType {
+    pub const ALL: [Self; 2] = [Self::Combined, Self::PerObject];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Combined => "Combined",
+            Self::PerObject => "Per Object",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrimType {
+    Auto,
+    OuterOnly,
+    InnerOnly,
+    OuterAndInner,
+    NoBrim,
+}
+
+impl BrimType {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::OuterOnly,
+        Self::InnerOnly,
+        Self::OuterAndInner,
+        Self::NoBrim,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::OuterOnly => "Outer Only",
+            Self::InnerOnly => "Inner Only",
+            Self::OuterAndInner => "Outer & Inner",
+            Self::NoBrim => "No Brim",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlicingMode {
+    Regular,
+    EvenOdd,
+    CloseHoles,
+}
+
+impl SlicingMode {
+    pub const ALL: [Self; 3] = [Self::Regular, Self::EvenOdd, Self::CloseHoles];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Regular",
+            Self::EvenOdd => "Even-Odd",
+            Self::CloseHoles => "Close Holes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LabelObjectsMode {
+    Disabled,
+    OctoPrint,
+    Firmware,
+}
+
+impl LabelObjectsMode {
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::OctoPrint, Self::Firmware];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::OctoPrint => "OctoPrint Comments",
+            Self::Firmware => "Firmware (EXCLUDE_OBJECT)",
+        }
+    }
 }
 
 impl PrintSequence {
@@ -1612,17 +1784,41 @@ pub struct ProcessProfile {
     pub seam_gap_pct: f32,
     pub scarf_seam: ScarfSeamMode,
     pub scarf_length: f32,
+    pub scarf_angle_threshold: f32,
+    pub scarf_steps: usize,
+    pub scarf_speed: f32,
+    pub scarf_flow_ratio: f32,
+    pub role_based_wipe_speed: bool,
+    pub wipe_speed_pct: f32,
+    pub wipe_on_loops: bool,
+    pub wipe_inward: bool,
+    pub wipe_before_external_loop: bool,
     pub wall_generator: WallGenerator,
     pub wall_order: WallOrder,
+    pub wall_transition_length_pct: f32,
+    pub wall_transition_threshold_angle: f32,
+    pub min_wall_width_pct: f32,
+    pub min_feature_size_pct: f32,
+    pub only_one_wall_first_layer: bool,
+    pub extra_perimeters_on_overhangs: bool,
     pub precise_wall: bool,
     pub precise_z_height: bool,
     pub resolution_mm: f32,
+    pub slice_gap_closing_radius: f32,
     pub arc_fitting: bool,
+    pub overhang_reverse: bool,
+    pub overhang_reverse_threshold_pct: f32,
     pub elephant_foot_compensation: f32,
+    pub elephant_foot_compensation_layers: usize,
+    pub xy_first_layer_compensation: f32,
     pub xy_contour_compensation: f32,
     pub xy_hole_compensation: f32,
+    pub convert_holes_to_polyholes: bool,
     pub ironing_enabled: bool,
     pub ironing_type: IroningType,
+    pub ironing_pattern: IroningPattern,
+    pub ironing_angle: f32,
+    pub ironing_inset: f32,
     pub ironing_speed: f32,
     pub ironing_flow_pct: f32,
     pub ironing_spacing: f32,
@@ -1650,16 +1846,25 @@ pub struct ProcessProfile {
     pub bottom_shell_thickness: f32,
     pub top_surface_pattern: SurfacePattern,
     pub bottom_surface_pattern: SurfacePattern,
+    pub internal_solid_infill_pattern: SurfacePattern,
     pub sparse_infill_density: f32,
     pub sparse_infill_pattern: InfillPattern,
+    pub fill_multiline: usize,
     pub infill_wall_overlap_pct: f32,
+    pub top_bottom_infill_wall_overlap_pct: f32,
     pub infill_direction_deg: f32,
+    pub infill_rotate_angle: f32,
     pub infill_combination: usize,
+    pub infill_anchor_mm: f32,
+    pub infill_anchor_max_mm: f32,
     pub solid_infill_threshold_area: f32,
+    pub detect_narrow_internal_solid_infill: bool,
+    pub filter_out_gap_fill: f32,
 
     // --- Speed & Acceleration ---
     pub first_layer_speed: f32,
     pub first_layer_infill_speed: f32,
+    pub slow_down_layers: usize,
     pub outer_wall_speed: f32,
     pub inner_wall_speed: f32,
     pub small_perimeter_speed_pct: f32,
@@ -1671,6 +1876,7 @@ pub struct ProcessProfile {
     pub bridge_speed: f32,
     pub internal_bridge_speed: f32,
     pub enable_overhang_speed: bool,
+    pub slowdown_for_curled_perimeters: bool,
     pub overhang_speed_10_25: f32,
     pub overhang_speed_25_50: f32,
     pub overhang_speed_50_75: f32,
@@ -1678,10 +1884,14 @@ pub struct ProcessProfile {
     pub support_speed: f32,
     pub support_interface_speed: f32,
     pub travel_speed: f32,
+    pub travel_speed_z: f32,
+    pub initial_layer_travel_speed_pct: f32,
     pub normal_accel: f32,
     pub outer_wall_accel: f32,
     pub inner_wall_accel: f32,
     pub sparse_infill_accel: f32,
+    pub internal_solid_infill_accel: f32,
+    pub gap_infill_accel: f32,
     pub bridge_accel: f32,
     pub first_layer_accel: f32,
     pub top_surface_accel: f32,
@@ -1690,6 +1900,7 @@ pub struct ProcessProfile {
     pub accel_to_decel_factor: f32,
     pub extrusion_rate_smoothing: f32,
     pub xy_jerk: f32,
+    pub first_layer_jerk: f32,
     pub outer_wall_jerk: f32,
     pub inner_wall_jerk: f32,
     pub infill_jerk: f32,
@@ -1711,19 +1922,36 @@ pub struct ProcessProfile {
     pub max_bridge_length: f32,
     pub support_density: f32,
     pub support_wall_loops: usize,
+    pub support_expansion: f32,
+    pub raft_first_layer_density: f32,
+    pub raft_first_layer_expansion: f32,
+    pub raft_expansion: f32,
+    pub support_interface_not_for_body: bool,
     pub support_top_z_distance: f32,
     pub support_bottom_z_distance: f32,
     pub support_interface_layers: usize,
     pub support_interface_bottom_layers: usize,
+    pub support_interface_pattern: SupportInterfacePattern,
+    pub support_interface_loop_pattern: bool,
     pub support_interface_spacing: f32,
+    pub support_bottom_interface_spacing: f32,
     pub support_xy_distance: f32,
+    pub support_object_first_layer_gap: f32,
+    pub independent_support_layer_height: bool,
     pub tree_branch_angle: f32,
     pub tree_branch_diameter: f32,
     pub tree_branch_diameter_angle: f32,
     pub tree_branch_distance: f32,
     pub tree_tip_diameter: f32,
+    pub tree_support_top_rate: f32,
+    pub tree_support_wall_count: usize,
+    pub tree_support_adaptive_layer_height: bool,
     pub tree_support_auto_brim: bool,
     pub tree_support_brim_width: f32,
+    pub support_ironing: bool,
+    pub support_ironing_pattern: SupportIroningPattern,
+    pub support_ironing_flow_pct: f32,
+    pub support_ironing_spacing: f32,
 
     // --- Cooling ---
     pub min_fan_speed_pct: f32,
@@ -1745,26 +1973,41 @@ pub struct ProcessProfile {
     pub wipe_tower_y: f32,
     pub wipe_tower_brim_width: f32,
     pub wipe_tower_no_sparse_layers: bool,
+    pub wipe_tower_rotation_angle: f32,
+    pub wipe_tower_cone_angle: f32,
+    pub wipe_tower_max_purge_speed: f32,
     pub support_filament: usize,
     pub support_interface_filament: usize,
+    pub flush_multiplier: f32,
     pub flush_into_infill: bool,
     pub flush_into_support: bool,
+    pub flush_into_objects: bool,
+    pub enable_filament_ramming: bool,
+    pub interlocking_beam: bool,
+    pub interlocking_beam_width: f32,
+    pub interlocking_beam_layer_count: usize,
     pub ooze_prevention: bool,
     pub standby_temperature_delta: f32,
 
     // --- Others / Adhesion / Special Modes ---
     pub adhesion: AdhesionType,
+    pub skirt_type: SkirtType,
     pub skirt_loops: usize,
     pub skirt_height: usize,
     pub skirt_distance: f32,
+    pub min_skirt_length: f32,
+    pub skirt_start_angle_deg: f32,
     pub draft_shield: DraftShieldMode,
+    pub brim_type: BrimType,
     pub brim_width: f32,
     pub brim_object_gap: f32,
+    pub brim_type_outer_only: bool,
     pub brim_ears_max_angle: f32,
     pub brim_ears_detection_length: f32,
     pub raft_layers: usize,
     pub raft_contact_z: f32,
     pub print_sequence: PrintSequence,
+    pub slicing_mode: SlicingMode,
     pub spiral_vase_mode: bool,
     pub fuzzy_skin: FuzzySkinMode,
     pub fuzzy_skin_first_layer: bool,
@@ -1773,6 +2016,10 @@ pub struct ProcessProfile {
     pub fuzzy_skin_point_dist: f32,
     pub reduce_infill_retraction: bool,
     pub exclude_objects: bool,
+    pub label_objects: LabelObjectsMode,
+    pub verbose_gcode: bool,
+    pub gcode_add_line_number: bool,
+    pub timelapse_type_smooth: bool,
     pub filename_format: String,
 }
 
@@ -1798,17 +2045,41 @@ impl ProcessProfile {
             seam_gap_pct: 10.0,
             scarf_seam: ScarfSeamMode::Contour,
             scarf_length: 10.0,
+            scarf_angle_threshold: 155.0,
+            scarf_steps: 10,
+            scarf_speed: 100.0,
+            scarf_flow_ratio: 1.0,
+            role_based_wipe_speed: true,
+            wipe_speed_pct: 80.0,
+            wipe_on_loops: false,
+            wipe_inward: false,
+            wipe_before_external_loop: false,
             wall_generator: WallGenerator::Arachne,
             wall_order: WallOrder::InnerOuter,
+            wall_transition_length_pct: 100.0,
+            wall_transition_threshold_angle: 10.0,
+            min_wall_width_pct: 85.0,
+            min_feature_size_pct: 25.0,
+            only_one_wall_first_layer: false,
+            extra_perimeters_on_overhangs: false,
             precise_wall: true,
             precise_z_height: true,
             resolution_mm: 0.012,
+            slice_gap_closing_radius: 0.049,
             arc_fitting: false,
+            overhang_reverse: false,
+            overhang_reverse_threshold_pct: 50.0,
             elephant_foot_compensation: 0.15,
+            elephant_foot_compensation_layers: 1,
+            xy_first_layer_compensation: 0.0,
             xy_contour_compensation: 0.0,
             xy_hole_compensation: 0.0,
+            convert_holes_to_polyholes: false,
             ironing_enabled: false,
             ironing_type: IroningType::TopSurfaces,
+            ironing_pattern: IroningPattern::Rectilinear,
+            ironing_angle: 45.0,
+            ironing_inset: 0.21,
             ironing_speed: 30.0,
             ironing_flow_pct: 10.0,
             ironing_spacing: 0.15,
@@ -1835,15 +2106,24 @@ impl ProcessProfile {
             bottom_shell_thickness: 0.8,
             top_surface_pattern: SurfacePattern::MonotonicLine,
             bottom_surface_pattern: SurfacePattern::Monotonic,
+            internal_solid_infill_pattern: SurfacePattern::Monotonic,
             sparse_infill_density: 15.0,
             sparse_infill_pattern: InfillPattern::Gyroid,
+            fill_multiline: 1,
             infill_wall_overlap_pct: 15.0,
+            top_bottom_infill_wall_overlap_pct: 25.0,
             infill_direction_deg: 45.0,
+            infill_rotate_angle: 0.0,
             infill_combination: 1,
+            infill_anchor_mm: 400.0,
+            infill_anchor_max_mm: 20.0,
             solid_infill_threshold_area: 0.0,
+            detect_narrow_internal_solid_infill: true,
+            filter_out_gap_fill: 0.0,
             // Speed & Accel
             first_layer_speed: 50.0,
             first_layer_infill_speed: 105.0,
+            slow_down_layers: 0,
             outer_wall_speed: 150.0,
             inner_wall_speed: 250.0,
             small_perimeter_speed_pct: 50.0,
@@ -1855,6 +2135,7 @@ impl ProcessProfile {
             bridge_speed: 45.0,
             internal_bridge_speed: 65.0,
             enable_overhang_speed: true,
+            slowdown_for_curled_perimeters: true,
             overhang_speed_10_25: 60.0,
             overhang_speed_25_50: 40.0,
             overhang_speed_50_75: 25.0,
@@ -1862,10 +2143,14 @@ impl ProcessProfile {
             support_speed: 130.0,
             support_interface_speed: 80.0,
             travel_speed: 500.0,
+            travel_speed_z: 0.0,
+            initial_layer_travel_speed_pct: 100.0,
             normal_accel: 8_000.0,
             outer_wall_accel: 4_500.0,
             inner_wall_accel: 6_500.0,
             sparse_infill_accel: 8_000.0,
+            internal_solid_infill_accel: 6_000.0,
+            gap_infill_accel: 4_000.0,
             bridge_accel: 2_000.0,
             first_layer_accel: 500.0,
             top_surface_accel: 2_000.0,
@@ -1874,6 +2159,7 @@ impl ProcessProfile {
             accel_to_decel_factor: 50.0,
             extrusion_rate_smoothing: 0.0,
             xy_jerk: 9.0,
+            first_layer_jerk: 9.0,
             outer_wall_jerk: 7.0,
             inner_wall_jerk: 9.0,
             infill_jerk: 12.0,
@@ -1894,19 +2180,36 @@ impl ProcessProfile {
             max_bridge_length: 10.0,
             support_density: 15.0,
             support_wall_loops: 1,
+            support_expansion: 0.0,
+            raft_first_layer_density: 90.0,
+            raft_first_layer_expansion: 2.0,
+            raft_expansion: 1.5,
+            support_interface_not_for_body: false,
             support_top_z_distance: 0.20,
             support_bottom_z_distance: 0.20,
             support_interface_layers: 3,
             support_interface_bottom_layers: 2,
+            support_interface_pattern: SupportInterfacePattern::Auto,
+            support_interface_loop_pattern: false,
             support_interface_spacing: 0.50,
+            support_bottom_interface_spacing: 0.50,
             support_xy_distance: 0.35,
+            support_object_first_layer_gap: 0.20,
+            independent_support_layer_height: true,
             tree_branch_angle: 40.0,
             tree_branch_diameter: 5.0,
             tree_branch_diameter_angle: 5.0,
             tree_branch_distance: 5.0,
             tree_tip_diameter: 0.8,
+            tree_support_top_rate: 30.0,
+            tree_support_wall_count: 0,
+            tree_support_adaptive_layer_height: true,
             tree_support_auto_brim: true,
             tree_support_brim_width: 3.0,
+            support_ironing: false,
+            support_ironing_pattern: SupportIroningPattern::Rectilinear,
+            support_ironing_flow_pct: 10.0,
+            support_ironing_spacing: 0.10,
             // Cooling
             min_fan_speed_pct: 80.0,
             max_fan_speed_pct: 100.0,
@@ -1926,25 +2229,40 @@ impl ProcessProfile {
             wipe_tower_y: 80.0,
             wipe_tower_brim_width: 3.0,
             wipe_tower_no_sparse_layers: false,
+            wipe_tower_rotation_angle: 0.0,
+            wipe_tower_cone_angle: 0.0,
+            wipe_tower_max_purge_speed: 90.0,
             support_filament: 0,
             support_interface_filament: 0,
+            flush_multiplier: 1.0,
             flush_into_infill: false,
             flush_into_support: true,
+            flush_into_objects: false,
+            enable_filament_ramming: true,
+            interlocking_beam: false,
+            interlocking_beam_width: 2.5,
+            interlocking_beam_layer_count: 2,
             ooze_prevention: false,
             standby_temperature_delta: -5.0,
             // Others
             adhesion: AdhesionType::Skirt,
+            skirt_type: SkirtType::Combined,
             skirt_loops: 2,
             skirt_height: 1,
             skirt_distance: 4.0,
+            min_skirt_length: 0.0,
+            skirt_start_angle_deg: -135.0,
             draft_shield: DraftShieldMode::Disabled,
+            brim_type: BrimType::Auto,
             brim_width: 5.0,
             brim_object_gap: 0.15,
+            brim_type_outer_only: true,
             brim_ears_max_angle: 125.0,
             brim_ears_detection_length: 1.0,
             raft_layers: 0,
             raft_contact_z: 0.15,
             print_sequence: PrintSequence::ByLayer,
+            slicing_mode: SlicingMode::Regular,
             spiral_vase_mode: false,
             fuzzy_skin: FuzzySkinMode::None,
             fuzzy_skin_first_layer: false,
@@ -1953,6 +2271,10 @@ impl ProcessProfile {
             fuzzy_skin_point_dist: 0.80,
             reduce_infill_retraction: true,
             exclude_objects: true,
+            label_objects: LabelObjectsMode::Firmware,
+            verbose_gcode: false,
+            gcode_add_line_number: false,
+            timelapse_type_smooth: false,
             filename_format: "{plate}_{time}_{material}.gcode".to_string(),
         }
     }
@@ -2087,6 +2409,10 @@ pub fn printers_overrides_path() -> Option<std::path::PathBuf> {
 
 pub fn filaments_overrides_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join("filaments_overrides.ini"))
+}
+
+pub fn processes_overrides_path() -> Option<std::path::PathBuf> {
+    config_dir().map(|d| d.join("processes_overrides.ini"))
 }
 
 impl PrinterProfile {
@@ -2599,6 +2925,724 @@ impl FilamentProfile {
     }
 }
 
+impl ProcessProfile {
+    /// Returns the factory default process preset matching `name`, if any.
+    pub fn default_for(name: &str) -> Option<Self> {
+        Self::presets().into_iter().find(|p| p.name == name)
+    }
+
+    /// Serialize all fields of this process profile as `key=value\n` lines.
+    pub fn serialize_fields(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(out, "layer_height={}", self.layer_height);
+        let _ = writeln!(out, "first_layer_height={}", self.first_layer_height);
+        let _ = writeln!(out, "line_width={}", self.line_width);
+        let _ = writeln!(out, "first_layer_line_width={}", self.first_layer_line_width);
+        let _ = writeln!(out, "outer_wall_line_width={}", self.outer_wall_line_width);
+        let _ = writeln!(out, "inner_wall_line_width={}", self.inner_wall_line_width);
+        let _ = writeln!(out, "top_surface_line_width={}", self.top_surface_line_width);
+        let _ = writeln!(out, "infill_line_width={}", self.infill_line_width);
+        let _ = writeln!(out, "solid_infill_line_width={}", self.solid_infill_line_width);
+        let _ = writeln!(out, "support_line_width={}", self.support_line_width);
+        let _ = writeln!(out, "bridge_line_width={}", self.bridge_line_width);
+        let _ = writeln!(out, "seam_position={:?}", self.seam_position);
+        let _ = writeln!(out, "staggered_inner_seams={}", self.staggered_inner_seams);
+        let _ = writeln!(out, "seam_gap_pct={}", self.seam_gap_pct);
+        let _ = writeln!(out, "scarf_seam={:?}", self.scarf_seam);
+        let _ = writeln!(out, "scarf_length={}", self.scarf_length);
+        let _ = writeln!(out, "scarf_angle_threshold={}", self.scarf_angle_threshold);
+        let _ = writeln!(out, "scarf_steps={}", self.scarf_steps);
+        let _ = writeln!(out, "scarf_speed={}", self.scarf_speed);
+        let _ = writeln!(out, "scarf_flow_ratio={}", self.scarf_flow_ratio);
+        let _ = writeln!(out, "role_based_wipe_speed={}", self.role_based_wipe_speed);
+        let _ = writeln!(out, "wipe_speed_pct={}", self.wipe_speed_pct);
+        let _ = writeln!(out, "wipe_on_loops={}", self.wipe_on_loops);
+        let _ = writeln!(out, "wipe_inward={}", self.wipe_inward);
+        let _ = writeln!(out, "wipe_before_external_loop={}", self.wipe_before_external_loop);
+        let _ = writeln!(out, "wall_generator={:?}", self.wall_generator);
+        let _ = writeln!(out, "wall_order={:?}", self.wall_order);
+        let _ = writeln!(out, "wall_transition_length_pct={}", self.wall_transition_length_pct);
+        let _ = writeln!(out, "wall_transition_threshold_angle={}", self.wall_transition_threshold_angle);
+        let _ = writeln!(out, "min_wall_width_pct={}", self.min_wall_width_pct);
+        let _ = writeln!(out, "min_feature_size_pct={}", self.min_feature_size_pct);
+        let _ = writeln!(out, "only_one_wall_first_layer={}", self.only_one_wall_first_layer);
+        let _ = writeln!(out, "extra_perimeters_on_overhangs={}", self.extra_perimeters_on_overhangs);
+        let _ = writeln!(out, "precise_wall={}", self.precise_wall);
+        let _ = writeln!(out, "precise_z_height={}", self.precise_z_height);
+        let _ = writeln!(out, "resolution_mm={}", self.resolution_mm);
+        let _ = writeln!(out, "slice_gap_closing_radius={}", self.slice_gap_closing_radius);
+        let _ = writeln!(out, "arc_fitting={}", self.arc_fitting);
+        let _ = writeln!(out, "overhang_reverse={}", self.overhang_reverse);
+        let _ = writeln!(out, "overhang_reverse_threshold_pct={}", self.overhang_reverse_threshold_pct);
+        let _ = writeln!(out, "elephant_foot_compensation={}", self.elephant_foot_compensation);
+        let _ = writeln!(out, "elephant_foot_compensation_layers={}", self.elephant_foot_compensation_layers);
+        let _ = writeln!(out, "xy_first_layer_compensation={}", self.xy_first_layer_compensation);
+        let _ = writeln!(out, "xy_contour_compensation={}", self.xy_contour_compensation);
+        let _ = writeln!(out, "xy_hole_compensation={}", self.xy_hole_compensation);
+        let _ = writeln!(out, "convert_holes_to_polyholes={}", self.convert_holes_to_polyholes);
+        let _ = writeln!(out, "ironing_enabled={}", self.ironing_enabled);
+        let _ = writeln!(out, "ironing_type={:?}", self.ironing_type);
+        let _ = writeln!(out, "ironing_pattern={:?}", self.ironing_pattern);
+        let _ = writeln!(out, "ironing_angle={}", self.ironing_angle);
+        let _ = writeln!(out, "ironing_inset={}", self.ironing_inset);
+        let _ = writeln!(out, "ironing_speed={}", self.ironing_speed);
+        let _ = writeln!(out, "ironing_flow_pct={}", self.ironing_flow_pct);
+        let _ = writeln!(out, "ironing_spacing={}", self.ironing_spacing);
+        let _ = writeln!(out, "bridge_flow={}", self.bridge_flow);
+        let _ = writeln!(out, "bridge_density_pct={}", self.bridge_density_pct);
+        let _ = writeln!(out, "bridge_angle_deg={}", self.bridge_angle_deg);
+        let _ = writeln!(out, "thick_bridges={}", self.thick_bridges);
+        let _ = writeln!(out, "counterbore_hole_bridging={:?}", self.counterbore_hole_bridging);
+        let _ = writeln!(out, "first_layer_flow_ratio={}", self.first_layer_flow_ratio);
+        let _ = writeln!(out, "top_solid_infill_flow_ratio={}", self.top_solid_infill_flow_ratio);
+        let _ = writeln!(out, "bottom_solid_infill_flow_ratio={}", self.bottom_solid_infill_flow_ratio);
+        let _ = writeln!(out, "avoid_crossing_wall={}", self.avoid_crossing_wall);
+        let _ = writeln!(out, "avoid_crossing_wall_max_detour={}", self.avoid_crossing_wall_max_detour);
+        let _ = writeln!(out, "wall_loops={}", self.wall_loops);
+        let _ = writeln!(out, "alternate_extra_wall={}", self.alternate_extra_wall);
+        let _ = writeln!(out, "ensure_vertical_shell_thickness={}", self.ensure_vertical_shell_thickness);
+        let _ = writeln!(out, "detect_thin_wall={}", self.detect_thin_wall);
+        let _ = writeln!(out, "only_one_wall_top={}", self.only_one_wall_top);
+        let _ = writeln!(out, "detect_overhang_wall={}", self.detect_overhang_wall);
+        let _ = writeln!(out, "top_shell_layers={}", self.top_shell_layers);
+        let _ = writeln!(out, "top_shell_thickness={}", self.top_shell_thickness);
+        let _ = writeln!(out, "bottom_shell_layers={}", self.bottom_shell_layers);
+        let _ = writeln!(out, "bottom_shell_thickness={}", self.bottom_shell_thickness);
+        let _ = writeln!(out, "top_surface_pattern={:?}", self.top_surface_pattern);
+        let _ = writeln!(out, "bottom_surface_pattern={:?}", self.bottom_surface_pattern);
+        let _ = writeln!(out, "sparse_infill_density={}", self.sparse_infill_density);
+        let _ = writeln!(out, "sparse_infill_pattern={:?}", self.sparse_infill_pattern);
+        let _ = writeln!(out, "fill_multiline={}", self.fill_multiline);
+        let _ = writeln!(out, "infill_wall_overlap_pct={}", self.infill_wall_overlap_pct);
+        let _ = writeln!(out, "top_bottom_infill_wall_overlap_pct={}", self.top_bottom_infill_wall_overlap_pct);
+        let _ = writeln!(out, "infill_direction_deg={}", self.infill_direction_deg);
+        let _ = writeln!(out, "infill_rotate_angle={}", self.infill_rotate_angle);
+        let _ = writeln!(out, "infill_combination={}", self.infill_combination);
+        let _ = writeln!(out, "solid_infill_threshold_area={}", self.solid_infill_threshold_area);
+        let _ = writeln!(out, "detect_narrow_internal_solid_infill={}", self.detect_narrow_internal_solid_infill);
+        let _ = writeln!(out, "filter_out_gap_fill={}", self.filter_out_gap_fill);
+        let _ = writeln!(out, "first_layer_speed={}", self.first_layer_speed);
+        let _ = writeln!(out, "first_layer_infill_speed={}", self.first_layer_infill_speed);
+        let _ = writeln!(out, "slow_down_layers={}", self.slow_down_layers);
+        let _ = writeln!(out, "outer_wall_speed={}", self.outer_wall_speed);
+        let _ = writeln!(out, "inner_wall_speed={}", self.inner_wall_speed);
+        let _ = writeln!(out, "small_perimeter_speed_pct={}", self.small_perimeter_speed_pct);
+        let _ = writeln!(out, "small_perimeter_threshold={}", self.small_perimeter_threshold);
+        let _ = writeln!(out, "infill_speed={}", self.infill_speed);
+        let _ = writeln!(out, "solid_infill_speed={}", self.solid_infill_speed);
+        let _ = writeln!(out, "top_surface_speed={}", self.top_surface_speed);
+        let _ = writeln!(out, "gap_infill_speed={}", self.gap_infill_speed);
+        let _ = writeln!(out, "bridge_speed={}", self.bridge_speed);
+        let _ = writeln!(out, "internal_bridge_speed={}", self.internal_bridge_speed);
+        let _ = writeln!(out, "enable_overhang_speed={}", self.enable_overhang_speed);
+        let _ = writeln!(out, "overhang_speed_10_25={}", self.overhang_speed_10_25);
+        let _ = writeln!(out, "overhang_speed_25_50={}", self.overhang_speed_25_50);
+        let _ = writeln!(out, "overhang_speed_50_75={}", self.overhang_speed_50_75);
+        let _ = writeln!(out, "overhang_speed_75_100={}", self.overhang_speed_75_100);
+        let _ = writeln!(out, "support_speed={}", self.support_speed);
+        let _ = writeln!(out, "support_interface_speed={}", self.support_interface_speed);
+        let _ = writeln!(out, "travel_speed={}", self.travel_speed);
+        let _ = writeln!(out, "travel_speed_z={}", self.travel_speed_z);
+        let _ = writeln!(out, "normal_accel={}", self.normal_accel);
+        let _ = writeln!(out, "outer_wall_accel={}", self.outer_wall_accel);
+        let _ = writeln!(out, "inner_wall_accel={}", self.inner_wall_accel);
+        let _ = writeln!(out, "sparse_infill_accel={}", self.sparse_infill_accel);
+        let _ = writeln!(out, "internal_solid_infill_accel={}", self.internal_solid_infill_accel);
+        let _ = writeln!(out, "bridge_accel={}", self.bridge_accel);
+        let _ = writeln!(out, "first_layer_accel={}", self.first_layer_accel);
+        let _ = writeln!(out, "top_surface_accel={}", self.top_surface_accel);
+        let _ = writeln!(out, "travel_accel={}", self.travel_accel);
+        let _ = writeln!(out, "accel_to_decel_enable={}", self.accel_to_decel_enable);
+        let _ = writeln!(out, "accel_to_decel_factor={}", self.accel_to_decel_factor);
+        let _ = writeln!(out, "extrusion_rate_smoothing={}", self.extrusion_rate_smoothing);
+        let _ = writeln!(out, "xy_jerk={}", self.xy_jerk);
+        let _ = writeln!(out, "first_layer_jerk={}", self.first_layer_jerk);
+        let _ = writeln!(out, "outer_wall_jerk={}", self.outer_wall_jerk);
+        let _ = writeln!(out, "inner_wall_jerk={}", self.inner_wall_jerk);
+        let _ = writeln!(out, "infill_jerk={}", self.infill_jerk);
+        let _ = writeln!(out, "top_surface_jerk={}", self.top_surface_jerk);
+        let _ = writeln!(out, "travel_jerk={}", self.travel_jerk);
+        let _ = writeln!(out, "enable_support={}", self.enable_support);
+        let _ = writeln!(out, "support_type={:?}", self.support_type);
+        let _ = writeln!(out, "support_style={:?}", self.support_style);
+        let _ = writeln!(out, "support_pattern={:?}", self.support_pattern);
+        let _ = writeln!(out, "support_base_pattern_spacing={}", self.support_base_pattern_spacing);
+        let _ = writeln!(out, "overhang_threshold_deg={}", self.overhang_threshold_deg);
+        let _ = writeln!(out, "support_on_build_plate_only={}", self.support_on_build_plate_only);
+        let _ = writeln!(out, "support_critical_regions_only={}", self.support_critical_regions_only);
+        let _ = writeln!(out, "support_threshold_overlap_pct={}", self.support_threshold_overlap_pct);
+        let _ = writeln!(out, "remove_small_overhangs={}", self.remove_small_overhangs);
+        let _ = writeln!(out, "dont_support_bridges={}", self.dont_support_bridges);
+        let _ = writeln!(out, "max_bridge_length={}", self.max_bridge_length);
+        let _ = writeln!(out, "support_density={}", self.support_density);
+        let _ = writeln!(out, "support_wall_loops={}", self.support_wall_loops);
+        let _ = writeln!(out, "support_expansion={}", self.support_expansion);
+        let _ = writeln!(out, "raft_first_layer_density={}", self.raft_first_layer_density);
+        let _ = writeln!(out, "raft_first_layer_expansion={}", self.raft_first_layer_expansion);
+        let _ = writeln!(out, "raft_expansion={}", self.raft_expansion);
+        let _ = writeln!(out, "support_interface_not_for_body={}", self.support_interface_not_for_body);
+        let _ = writeln!(out, "support_top_z_distance={}", self.support_top_z_distance);
+        let _ = writeln!(out, "support_bottom_z_distance={}", self.support_bottom_z_distance);
+        let _ = writeln!(out, "support_interface_layers={}", self.support_interface_layers);
+        let _ = writeln!(out, "support_interface_bottom_layers={}", self.support_interface_bottom_layers);
+        let _ = writeln!(out, "support_interface_pattern={:?}", self.support_interface_pattern);
+        let _ = writeln!(out, "support_interface_loop_pattern={}", self.support_interface_loop_pattern);
+        let _ = writeln!(out, "support_interface_spacing={}", self.support_interface_spacing);
+        let _ = writeln!(out, "support_bottom_interface_spacing={}", self.support_bottom_interface_spacing);
+        let _ = writeln!(out, "support_xy_distance={}", self.support_xy_distance);
+        let _ = writeln!(out, "support_object_first_layer_gap={}", self.support_object_first_layer_gap);
+        let _ = writeln!(out, "independent_support_layer_height={}", self.independent_support_layer_height);
+        let _ = writeln!(out, "tree_branch_angle={}", self.tree_branch_angle);
+        let _ = writeln!(out, "tree_branch_diameter={}", self.tree_branch_diameter);
+        let _ = writeln!(out, "tree_branch_diameter_angle={}", self.tree_branch_diameter_angle);
+        let _ = writeln!(out, "tree_branch_distance={}", self.tree_branch_distance);
+        let _ = writeln!(out, "tree_tip_diameter={}", self.tree_tip_diameter);
+        let _ = writeln!(out, "tree_support_top_rate={}", self.tree_support_top_rate);
+        let _ = writeln!(out, "tree_support_wall_count={}", self.tree_support_wall_count);
+        let _ = writeln!(out, "tree_support_adaptive_layer_height={}", self.tree_support_adaptive_layer_height);
+        let _ = writeln!(out, "tree_support_auto_brim={}", self.tree_support_auto_brim);
+        let _ = writeln!(out, "tree_support_brim_width={}", self.tree_support_brim_width);
+        let _ = writeln!(out, "support_ironing={}", self.support_ironing);
+        let _ = writeln!(out, "support_ironing_pattern={:?}", self.support_ironing_pattern);
+        let _ = writeln!(out, "support_ironing_flow_pct={}", self.support_ironing_flow_pct);
+        let _ = writeln!(out, "support_ironing_spacing={}", self.support_ironing_spacing);
+        let _ = writeln!(out, "min_fan_speed_pct={}", self.min_fan_speed_pct);
+        let _ = writeln!(out, "max_fan_speed_pct={}", self.max_fan_speed_pct);
+        let _ = writeln!(out, "disable_fan_first_layers={}", self.disable_fan_first_layers);
+        let _ = writeln!(out, "full_fan_speed_at_layer={}", self.full_fan_speed_at_layer);
+        let _ = writeln!(out, "overhang_fan_pct={}", self.overhang_fan_pct);
+        let _ = writeln!(out, "aux_part_fan_pct={}", self.aux_part_fan_pct);
+        let _ = writeln!(out, "exhaust_fan_pct={}", self.exhaust_fan_pct);
+        let _ = writeln!(out, "slow_down_for_cooling={}", self.slow_down_for_cooling);
+        let _ = writeln!(out, "min_layer_time_s={}", self.min_layer_time_s);
+        let _ = writeln!(out, "min_print_speed={}", self.min_print_speed);
+        let _ = writeln!(out, "prime_tower={}", self.prime_tower);
+        let _ = writeln!(out, "prime_tower_width={}", self.prime_tower_width);
+        let _ = writeln!(out, "prime_volume={}", self.prime_volume);
+        let _ = writeln!(out, "wipe_tower_x={}", self.wipe_tower_x);
+        let _ = writeln!(out, "wipe_tower_y={}", self.wipe_tower_y);
+        let _ = writeln!(out, "wipe_tower_brim_width={}", self.wipe_tower_brim_width);
+        let _ = writeln!(out, "wipe_tower_no_sparse_layers={}", self.wipe_tower_no_sparse_layers);
+        let _ = writeln!(out, "wipe_tower_rotation_angle={}", self.wipe_tower_rotation_angle);
+        let _ = writeln!(out, "wipe_tower_cone_angle={}", self.wipe_tower_cone_angle);
+        let _ = writeln!(out, "wipe_tower_max_purge_speed={}", self.wipe_tower_max_purge_speed);
+        let _ = writeln!(out, "support_filament={}", self.support_filament);
+        let _ = writeln!(out, "support_interface_filament={}", self.support_interface_filament);
+        let _ = writeln!(out, "flush_multiplier={}", self.flush_multiplier);
+        let _ = writeln!(out, "flush_into_infill={}", self.flush_into_infill);
+        let _ = writeln!(out, "flush_into_support={}", self.flush_into_support);
+        let _ = writeln!(out, "flush_into_objects={}", self.flush_into_objects);
+        let _ = writeln!(out, "enable_filament_ramming={}", self.enable_filament_ramming);
+        let _ = writeln!(out, "interlocking_beam={}", self.interlocking_beam);
+        let _ = writeln!(out, "interlocking_beam_width={}", self.interlocking_beam_width);
+        let _ = writeln!(out, "interlocking_beam_layer_count={}", self.interlocking_beam_layer_count);
+        let _ = writeln!(out, "ooze_prevention={}", self.ooze_prevention);
+        let _ = writeln!(out, "standby_temperature_delta={}", self.standby_temperature_delta);
+        let _ = writeln!(out, "adhesion={:?}", self.adhesion);
+        let _ = writeln!(out, "skirt_type={:?}", self.skirt_type);
+        let _ = writeln!(out, "skirt_loops={}", self.skirt_loops);
+        let _ = writeln!(out, "skirt_height={}", self.skirt_height);
+        let _ = writeln!(out, "skirt_distance={}", self.skirt_distance);
+        let _ = writeln!(out, "min_skirt_length={}", self.min_skirt_length);
+        let _ = writeln!(out, "draft_shield={:?}", self.draft_shield);
+        let _ = writeln!(out, "brim_type={:?}", self.brim_type);
+        let _ = writeln!(out, "brim_width={}", self.brim_width);
+        let _ = writeln!(out, "brim_object_gap={}", self.brim_object_gap);
+        let _ = writeln!(out, "brim_ears_max_angle={}", self.brim_ears_max_angle);
+        let _ = writeln!(out, "brim_ears_detection_length={}", self.brim_ears_detection_length);
+        let _ = writeln!(out, "raft_layers={}", self.raft_layers);
+        let _ = writeln!(out, "raft_contact_z={}", self.raft_contact_z);
+        let _ = writeln!(out, "print_sequence={:?}", self.print_sequence);
+        let _ = writeln!(out, "spiral_vase_mode={}", self.spiral_vase_mode);
+        let _ = writeln!(out, "fuzzy_skin={:?}", self.fuzzy_skin);
+        let _ = writeln!(out, "fuzzy_skin_first_layer={}", self.fuzzy_skin_first_layer);
+        let _ = writeln!(out, "fuzzy_skin_noise_type={:?}", self.fuzzy_skin_noise_type);
+        let _ = writeln!(out, "fuzzy_skin_thickness={}", self.fuzzy_skin_thickness);
+        let _ = writeln!(out, "fuzzy_skin_point_dist={}", self.fuzzy_skin_point_dist);
+        let _ = writeln!(out, "reduce_infill_retraction={}", self.reduce_infill_retraction);
+        let _ = writeln!(out, "exclude_objects={}", self.exclude_objects);
+        let _ = writeln!(out, "slicing_mode={:?}", self.slicing_mode);
+        let _ = writeln!(out, "label_objects={:?}", self.label_objects);
+        let _ = writeln!(out, "verbose_gcode={}", self.verbose_gcode);
+        let _ = writeln!(out, "gcode_add_line_number={}", self.gcode_add_line_number);
+        let _ = writeln!(out, "internal_solid_infill_pattern={:?}", self.internal_solid_infill_pattern);
+        let _ = writeln!(out, "infill_anchor_mm={}", self.infill_anchor_mm);
+        let _ = writeln!(out, "infill_anchor_max_mm={}", self.infill_anchor_max_mm);
+        let _ = writeln!(out, "slowdown_for_curled_perimeters={}", self.slowdown_for_curled_perimeters);
+        let _ = writeln!(out, "initial_layer_travel_speed_pct={}", self.initial_layer_travel_speed_pct);
+        let _ = writeln!(out, "gap_infill_accel={}", self.gap_infill_accel);
+        let _ = writeln!(out, "skirt_start_angle_deg={}", self.skirt_start_angle_deg);
+        let _ = writeln!(out, "brim_type_outer_only={}", self.brim_type_outer_only);
+        let _ = writeln!(out, "timelapse_type_smooth={}", self.timelapse_type_smooth);
+        let _ = writeln!(out, "filename_format={}", escape_ini_val(&self.filename_format));
+    }
+
+    /// Apply a single `key=value` pair onto this process profile (forward-compatible).
+    pub fn apply_field(&mut self, k: &str, v: &str) {
+        match k {
+            "layer_height" => { if let Ok(x) = v.parse() { self.layer_height = x; } }
+            "first_layer_height" => { if let Ok(x) = v.parse() { self.first_layer_height = x; } }
+            "line_width" => { if let Ok(x) = v.parse() { self.line_width = x; } }
+            "first_layer_line_width" => { if let Ok(x) = v.parse() { self.first_layer_line_width = x; } }
+            "outer_wall_line_width" => { if let Ok(x) = v.parse() { self.outer_wall_line_width = x; } }
+            "inner_wall_line_width" => { if let Ok(x) = v.parse() { self.inner_wall_line_width = x; } }
+            "top_surface_line_width" => { if let Ok(x) = v.parse() { self.top_surface_line_width = x; } }
+            "infill_line_width" => { if let Ok(x) = v.parse() { self.infill_line_width = x; } }
+            "solid_infill_line_width" => { if let Ok(x) = v.parse() { self.solid_infill_line_width = x; } }
+            "support_line_width" => { if let Ok(x) = v.parse() { self.support_line_width = x; } }
+            "bridge_line_width" => { if let Ok(x) = v.parse() { self.bridge_line_width = x; } }
+            "seam_position" => self.seam_position = match v {
+                "Aligned" => SeamPosition::Aligned,
+                "Nearest" => SeamPosition::Nearest,
+                "Back" => SeamPosition::Back,
+                "Random" => SeamPosition::Random,
+                _ => self.seam_position,
+            },
+            "staggered_inner_seams" => { if let Ok(b) = v.parse() { self.staggered_inner_seams = b; } }
+            "seam_gap_pct" => { if let Ok(x) = v.parse() { self.seam_gap_pct = x; } }
+            "scarf_seam" => self.scarf_seam = match v {
+                "None" => ScarfSeamMode::None,
+                "Contour" => ScarfSeamMode::Contour,
+                "ContourAndHole" => ScarfSeamMode::ContourAndHole,
+                _ => self.scarf_seam,
+            },
+            "scarf_length" => { if let Ok(x) = v.parse() { self.scarf_length = x; } }
+            "wall_generator" => self.wall_generator = match v {
+                "Classic" => WallGenerator::Classic,
+                "Arachne" => WallGenerator::Arachne,
+                _ => self.wall_generator,
+            },
+            "wall_order" => self.wall_order = match v {
+                "InnerOuter" => WallOrder::InnerOuter,
+                "OuterInner" => WallOrder::OuterInner,
+                "InnerOuterInner" => WallOrder::InnerOuterInner,
+                _ => self.wall_order,
+            },
+            "precise_wall" => { if let Ok(b) = v.parse() { self.precise_wall = b; } }
+            "precise_z_height" => { if let Ok(b) = v.parse() { self.precise_z_height = b; } }
+            "resolution_mm" => { if let Ok(x) = v.parse() { self.resolution_mm = x; } }
+            "arc_fitting" => { if let Ok(b) = v.parse() { self.arc_fitting = b; } }
+            "elephant_foot_compensation" => { if let Ok(x) = v.parse() { self.elephant_foot_compensation = x; } }
+            "xy_contour_compensation" => { if let Ok(x) = v.parse() { self.xy_contour_compensation = x; } }
+            "xy_hole_compensation" => { if let Ok(x) = v.parse() { self.xy_hole_compensation = x; } }
+            "ironing_enabled" => { if let Ok(b) = v.parse() { self.ironing_enabled = b; } }
+            "ironing_type" => self.ironing_type = match v {
+                "TopSurfaces" => IroningType::TopSurfaces,
+                "TopmostSurface" => IroningType::TopmostSurface,
+                "AllSolidLayers" => IroningType::AllSolidLayers,
+                _ => self.ironing_type,
+            },
+            "ironing_speed" => { if let Ok(x) = v.parse() { self.ironing_speed = x; } }
+            "ironing_flow_pct" => { if let Ok(x) = v.parse() { self.ironing_flow_pct = x; } }
+            "ironing_spacing" => { if let Ok(x) = v.parse() { self.ironing_spacing = x; } }
+            "bridge_flow" => { if let Ok(x) = v.parse() { self.bridge_flow = x; } }
+            "bridge_density_pct" => { if let Ok(x) = v.parse() { self.bridge_density_pct = x; } }
+            "bridge_angle_deg" => { if let Ok(x) = v.parse() { self.bridge_angle_deg = x; } }
+            "thick_bridges" => { if let Ok(b) = v.parse() { self.thick_bridges = b; } }
+            "counterbore_hole_bridging" => self.counterbore_hole_bridging = match v {
+                "None" => CounterboreBridging::None,
+                "Bridges" => CounterboreBridging::Bridges,
+                "SacrificialLayer" => CounterboreBridging::SacrificialLayer,
+                _ => self.counterbore_hole_bridging,
+            },
+            "first_layer_flow_ratio" => { if let Ok(x) = v.parse() { self.first_layer_flow_ratio = x; } }
+            "top_solid_infill_flow_ratio" => { if let Ok(x) = v.parse() { self.top_solid_infill_flow_ratio = x; } }
+            "bottom_solid_infill_flow_ratio" => { if let Ok(x) = v.parse() { self.bottom_solid_infill_flow_ratio = x; } }
+            "avoid_crossing_wall" => { if let Ok(b) = v.parse() { self.avoid_crossing_wall = b; } }
+            "avoid_crossing_wall_max_detour" => { if let Ok(x) = v.parse() { self.avoid_crossing_wall_max_detour = x; } }
+            "wall_loops" => { if let Ok(x) = v.parse() { self.wall_loops = x; } }
+            "alternate_extra_wall" => { if let Ok(b) = v.parse() { self.alternate_extra_wall = b; } }
+            "ensure_vertical_shell_thickness" => { if let Ok(b) = v.parse() { self.ensure_vertical_shell_thickness = b; } }
+            "detect_thin_wall" => { if let Ok(b) = v.parse() { self.detect_thin_wall = b; } }
+            "only_one_wall_top" => { if let Ok(b) = v.parse() { self.only_one_wall_top = b; } }
+            "detect_overhang_wall" => { if let Ok(b) = v.parse() { self.detect_overhang_wall = b; } }
+            "top_shell_layers" => { if let Ok(x) = v.parse() { self.top_shell_layers = x; } }
+            "top_shell_thickness" => { if let Ok(x) = v.parse() { self.top_shell_thickness = x; } }
+            "bottom_shell_layers" => { if let Ok(x) = v.parse() { self.bottom_shell_layers = x; } }
+            "bottom_shell_thickness" => { if let Ok(x) = v.parse() { self.bottom_shell_thickness = x; } }
+            "top_surface_pattern" => self.top_surface_pattern = match v {
+                "Monotonic" => SurfacePattern::Monotonic,
+                "MonotonicLine" => SurfacePattern::MonotonicLine,
+                "Rectilinear" => SurfacePattern::Rectilinear,
+                "Concentric" => SurfacePattern::Concentric,
+                _ => self.top_surface_pattern,
+            },
+            "bottom_surface_pattern" => self.bottom_surface_pattern = match v {
+                "Monotonic" => SurfacePattern::Monotonic,
+                "MonotonicLine" => SurfacePattern::MonotonicLine,
+                "Rectilinear" => SurfacePattern::Rectilinear,
+                "Concentric" => SurfacePattern::Concentric,
+                _ => self.bottom_surface_pattern,
+            },
+            "sparse_infill_density" => { if let Ok(x) = v.parse() { self.sparse_infill_density = x; } }
+            "sparse_infill_pattern" => self.sparse_infill_pattern = match v {
+                "Gyroid" => InfillPattern::Gyroid,
+                "Crosshatch" => InfillPattern::Crosshatch,
+                "Grid" => InfillPattern::Grid,
+                "Rectilinear" => InfillPattern::Rectilinear,
+                "Honeycomb" => InfillPattern::Honeycomb,
+                "Triangles" => InfillPattern::Triangles,
+                "Lines" => InfillPattern::Lines,
+                "Cubic" => InfillPattern::Cubic,
+                "AdaptiveCubic" => InfillPattern::AdaptiveCubic,
+                "Lightning" => InfillPattern::Lightning,
+                "Concentric" => InfillPattern::Concentric,
+                _ => self.sparse_infill_pattern,
+            },
+            "infill_wall_overlap_pct" => { if let Ok(x) = v.parse() { self.infill_wall_overlap_pct = x; } }
+            "infill_direction_deg" => { if let Ok(x) = v.parse() { self.infill_direction_deg = x; } }
+            "infill_combination" => { if let Ok(x) = v.parse() { self.infill_combination = x; } }
+            "solid_infill_threshold_area" => { if let Ok(x) = v.parse() { self.solid_infill_threshold_area = x; } }
+            "first_layer_speed" => { if let Ok(x) = v.parse() { self.first_layer_speed = x; } }
+            "first_layer_infill_speed" => { if let Ok(x) = v.parse() { self.first_layer_infill_speed = x; } }
+            "outer_wall_speed" => { if let Ok(x) = v.parse() { self.outer_wall_speed = x; } }
+            "inner_wall_speed" => { if let Ok(x) = v.parse() { self.inner_wall_speed = x; } }
+            "small_perimeter_speed_pct" => { if let Ok(x) = v.parse() { self.small_perimeter_speed_pct = x; } }
+            "small_perimeter_threshold" => { if let Ok(x) = v.parse() { self.small_perimeter_threshold = x; } }
+            "infill_speed" => { if let Ok(x) = v.parse() { self.infill_speed = x; } }
+            "solid_infill_speed" => { if let Ok(x) = v.parse() { self.solid_infill_speed = x; } }
+            "top_surface_speed" => { if let Ok(x) = v.parse() { self.top_surface_speed = x; } }
+            "gap_infill_speed" => { if let Ok(x) = v.parse() { self.gap_infill_speed = x; } }
+            "bridge_speed" => { if let Ok(x) = v.parse() { self.bridge_speed = x; } }
+            "internal_bridge_speed" => { if let Ok(x) = v.parse() { self.internal_bridge_speed = x; } }
+            "enable_overhang_speed" => { if let Ok(b) = v.parse() { self.enable_overhang_speed = b; } }
+            "overhang_speed_10_25" => { if let Ok(x) = v.parse() { self.overhang_speed_10_25 = x; } }
+            "overhang_speed_25_50" => { if let Ok(x) = v.parse() { self.overhang_speed_25_50 = x; } }
+            "overhang_speed_50_75" => { if let Ok(x) = v.parse() { self.overhang_speed_50_75 = x; } }
+            "overhang_speed_75_100" => { if let Ok(x) = v.parse() { self.overhang_speed_75_100 = x; } }
+            "support_speed" => { if let Ok(x) = v.parse() { self.support_speed = x; } }
+            "support_interface_speed" => { if let Ok(x) = v.parse() { self.support_interface_speed = x; } }
+            "travel_speed" => { if let Ok(x) = v.parse() { self.travel_speed = x; } }
+            "normal_accel" => { if let Ok(x) = v.parse() { self.normal_accel = x; } }
+            "outer_wall_accel" => { if let Ok(x) = v.parse() { self.outer_wall_accel = x; } }
+            "inner_wall_accel" => { if let Ok(x) = v.parse() { self.inner_wall_accel = x; } }
+            "sparse_infill_accel" => { if let Ok(x) = v.parse() { self.sparse_infill_accel = x; } }
+            "bridge_accel" => { if let Ok(x) = v.parse() { self.bridge_accel = x; } }
+            "first_layer_accel" => { if let Ok(x) = v.parse() { self.first_layer_accel = x; } }
+            "top_surface_accel" => { if let Ok(x) = v.parse() { self.top_surface_accel = x; } }
+            "travel_accel" => { if let Ok(x) = v.parse() { self.travel_accel = x; } }
+            "accel_to_decel_enable" => { if let Ok(b) = v.parse() { self.accel_to_decel_enable = b; } }
+            "accel_to_decel_factor" => { if let Ok(x) = v.parse() { self.accel_to_decel_factor = x; } }
+            "extrusion_rate_smoothing" => { if let Ok(x) = v.parse() { self.extrusion_rate_smoothing = x; } }
+            "xy_jerk" => { if let Ok(x) = v.parse() { self.xy_jerk = x; } }
+            "outer_wall_jerk" => { if let Ok(x) = v.parse() { self.outer_wall_jerk = x; } }
+            "inner_wall_jerk" => { if let Ok(x) = v.parse() { self.inner_wall_jerk = x; } }
+            "infill_jerk" => { if let Ok(x) = v.parse() { self.infill_jerk = x; } }
+            "top_surface_jerk" => { if let Ok(x) = v.parse() { self.top_surface_jerk = x; } }
+            "travel_jerk" => { if let Ok(x) = v.parse() { self.travel_jerk = x; } }
+            "enable_support" => { if let Ok(b) = v.parse() { self.enable_support = b; } }
+            "support_type" => self.support_type = match v {
+                "NormalAuto" => SupportType::NormalAuto,
+                "TreeAuto" => SupportType::TreeAuto,
+                "TreeOrganic" => SupportType::TreeOrganic,
+                "NormalManual" => SupportType::NormalManual,
+                "TreeManual" => SupportType::TreeManual,
+                _ => self.support_type,
+            },
+            "support_style" => self.support_style = match v {
+                "Default" => SupportStyle::Default,
+                "Grid" => SupportStyle::Grid,
+                "Snug" => SupportStyle::Snug,
+                "Organic" | "TreeOrganic" => SupportStyle::Organic,
+                "TreeSlim" => SupportStyle::TreeSlim,
+                "TreeStrong" => SupportStyle::TreeStrong,
+                "TreeHybrid" => SupportStyle::TreeHybrid,
+                _ => self.support_style,
+            },
+            "support_pattern" => self.support_pattern = match v {
+                "Rectilinear" => SupportPattern::Rectilinear,
+                "RectilinearGrid" => SupportPattern::RectilinearGrid,
+                "Honeycomb" => SupportPattern::Honeycomb,
+                "Lightning" => SupportPattern::Lightning,
+                "Hollow" => SupportPattern::Hollow,
+                _ => self.support_pattern,
+            },
+            "support_base_pattern_spacing" => { if let Ok(x) = v.parse() { self.support_base_pattern_spacing = x; } }
+            "overhang_threshold_deg" => { if let Ok(x) = v.parse() { self.overhang_threshold_deg = x; } }
+            "support_on_build_plate_only" => { if let Ok(b) = v.parse() { self.support_on_build_plate_only = b; } }
+            "support_critical_regions_only" => { if let Ok(b) = v.parse() { self.support_critical_regions_only = b; } }
+            "support_threshold_overlap_pct" => { if let Ok(x) = v.parse() { self.support_threshold_overlap_pct = x; } }
+            "remove_small_overhangs" => { if let Ok(b) = v.parse() { self.remove_small_overhangs = b; } }
+            "dont_support_bridges" => { if let Ok(b) = v.parse() { self.dont_support_bridges = b; } }
+            "max_bridge_length" => { if let Ok(x) = v.parse() { self.max_bridge_length = x; } }
+            "support_density" => { if let Ok(x) = v.parse() { self.support_density = x; } }
+            "support_wall_loops" => { if let Ok(x) = v.parse() { self.support_wall_loops = x; } }
+            "support_top_z_distance" => { if let Ok(x) = v.parse() { self.support_top_z_distance = x; } }
+            "support_bottom_z_distance" => { if let Ok(x) = v.parse() { self.support_bottom_z_distance = x; } }
+            "support_interface_layers" => { if let Ok(x) = v.parse() { self.support_interface_layers = x; } }
+            "support_interface_bottom_layers" => { if let Ok(x) = v.parse() { self.support_interface_bottom_layers = x; } }
+            "support_interface_spacing" => { if let Ok(x) = v.parse() { self.support_interface_spacing = x; } }
+            "support_xy_distance" => { if let Ok(x) = v.parse() { self.support_xy_distance = x; } }
+            "tree_branch_angle" => { if let Ok(x) = v.parse() { self.tree_branch_angle = x; } }
+            "tree_branch_diameter" => { if let Ok(x) = v.parse() { self.tree_branch_diameter = x; } }
+            "tree_branch_diameter_angle" => { if let Ok(x) = v.parse() { self.tree_branch_diameter_angle = x; } }
+            "tree_branch_distance" => { if let Ok(x) = v.parse() { self.tree_branch_distance = x; } }
+            "tree_tip_diameter" => { if let Ok(x) = v.parse() { self.tree_tip_diameter = x; } }
+            "tree_support_auto_brim" => { if let Ok(b) = v.parse() { self.tree_support_auto_brim = b; } }
+            "tree_support_brim_width" => { if let Ok(x) = v.parse() { self.tree_support_brim_width = x; } }
+            "min_fan_speed_pct" => { if let Ok(x) = v.parse() { self.min_fan_speed_pct = x; } }
+            "max_fan_speed_pct" => { if let Ok(x) = v.parse() { self.max_fan_speed_pct = x; } }
+            "disable_fan_first_layers" => { if let Ok(x) = v.parse() { self.disable_fan_first_layers = x; } }
+            "full_fan_speed_at_layer" => { if let Ok(x) = v.parse() { self.full_fan_speed_at_layer = x; } }
+            "overhang_fan_pct" => { if let Ok(x) = v.parse() { self.overhang_fan_pct = x; } }
+            "aux_part_fan_pct" => { if let Ok(x) = v.parse() { self.aux_part_fan_pct = x; } }
+            "exhaust_fan_pct" => { if let Ok(x) = v.parse() { self.exhaust_fan_pct = x; } }
+            "slow_down_for_cooling" => { if let Ok(b) = v.parse() { self.slow_down_for_cooling = b; } }
+            "min_layer_time_s" => { if let Ok(x) = v.parse() { self.min_layer_time_s = x; } }
+            "min_print_speed" => { if let Ok(x) = v.parse() { self.min_print_speed = x; } }
+            "prime_tower" => { if let Ok(b) = v.parse() { self.prime_tower = b; } }
+            "prime_tower_width" => { if let Ok(x) = v.parse() { self.prime_tower_width = x; } }
+            "prime_volume" => { if let Ok(x) = v.parse() { self.prime_volume = x; } }
+            "wipe_tower_x" => { if let Ok(x) = v.parse() { self.wipe_tower_x = x; } }
+            "wipe_tower_y" => { if let Ok(x) = v.parse() { self.wipe_tower_y = x; } }
+            "wipe_tower_brim_width" => { if let Ok(x) = v.parse() { self.wipe_tower_brim_width = x; } }
+            "wipe_tower_no_sparse_layers" => { if let Ok(b) = v.parse() { self.wipe_tower_no_sparse_layers = b; } }
+            "support_filament" => { if let Ok(x) = v.parse() { self.support_filament = x; } }
+            "support_interface_filament" => { if let Ok(x) = v.parse() { self.support_interface_filament = x; } }
+            "flush_into_infill" => { if let Ok(b) = v.parse() { self.flush_into_infill = b; } }
+            "flush_into_support" => { if let Ok(b) = v.parse() { self.flush_into_support = b; } }
+            "ooze_prevention" => { if let Ok(b) = v.parse() { self.ooze_prevention = b; } }
+            "standby_temperature_delta" => { if let Ok(x) = v.parse() { self.standby_temperature_delta = x; } }
+            "adhesion" => self.adhesion = match v {
+                "None" => AdhesionType::None,
+                "Skirt" => AdhesionType::Skirt,
+                "Brim" => AdhesionType::Brim,
+                "BrimEars" => AdhesionType::BrimEars,
+                "Raft" => AdhesionType::Raft,
+                _ => self.adhesion,
+            },
+            "skirt_loops" => { if let Ok(x) = v.parse() { self.skirt_loops = x; } }
+            "skirt_height" => { if let Ok(x) = v.parse() { self.skirt_height = x; } }
+            "skirt_distance" => { if let Ok(x) = v.parse() { self.skirt_distance = x; } }
+            "draft_shield" => self.draft_shield = match v {
+                "Disabled" => DraftShieldMode::Disabled,
+                "Limited" => DraftShieldMode::Limited,
+                "Enabled" => DraftShieldMode::Enabled,
+                _ => self.draft_shield,
+            },
+            "brim_width" => { if let Ok(x) = v.parse() { self.brim_width = x; } }
+            "brim_object_gap" => { if let Ok(x) = v.parse() { self.brim_object_gap = x; } }
+            "brim_ears_max_angle" => { if let Ok(x) = v.parse() { self.brim_ears_max_angle = x; } }
+            "brim_ears_detection_length" => { if let Ok(x) = v.parse() { self.brim_ears_detection_length = x; } }
+            "raft_layers" => { if let Ok(x) = v.parse() { self.raft_layers = x; } }
+            "raft_contact_z" => { if let Ok(x) = v.parse() { self.raft_contact_z = x; } }
+            "print_sequence" => self.print_sequence = match v {
+                "ByLayer" => PrintSequence::ByLayer,
+                "ByObject" => PrintSequence::ByObject,
+                _ => self.print_sequence,
+            },
+            "spiral_vase_mode" => { if let Ok(b) = v.parse() { self.spiral_vase_mode = b; } }
+            "fuzzy_skin" => self.fuzzy_skin = match v {
+                "None" => FuzzySkinMode::None,
+                "Contour" => FuzzySkinMode::Contour,
+                "AllWalls" => FuzzySkinMode::AllWalls,
+                _ => self.fuzzy_skin,
+            },
+            "fuzzy_skin_first_layer" => { if let Ok(b) = v.parse() { self.fuzzy_skin_first_layer = b; } }
+            "fuzzy_skin_noise_type" => self.fuzzy_skin_noise_type = match v {
+                "Classic" => FuzzySkinNoise::Classic,
+                "Perlin" => FuzzySkinNoise::Perlin,
+                "Billow" => FuzzySkinNoise::Billow,
+                "Ridged" => FuzzySkinNoise::Ridged,
+                _ => self.fuzzy_skin_noise_type,
+            },
+            "fuzzy_skin_thickness" => { if let Ok(x) = v.parse() { self.fuzzy_skin_thickness = x; } }
+            "fuzzy_skin_point_dist" => { if let Ok(x) = v.parse() { self.fuzzy_skin_point_dist = x; } }
+            "reduce_infill_retraction" => { if let Ok(b) = v.parse() { self.reduce_infill_retraction = b; } }
+            "exclude_objects" => { if let Ok(b) = v.parse() { self.exclude_objects = b; } }
+            "role_based_wipe_speed" => { if let Ok(b) = v.parse() { self.role_based_wipe_speed = b; } }
+            "wipe_speed_pct" => { if let Ok(x) = v.parse() { self.wipe_speed_pct = x; } }
+            "wipe_on_loops" => { if let Ok(b) = v.parse() { self.wipe_on_loops = b; } }
+            "wipe_inward" => { if let Ok(b) = v.parse() { self.wipe_inward = b; } }
+            "wipe_before_external_loop" => { if let Ok(b) = v.parse() { self.wipe_before_external_loop = b; } }
+            "wall_transition_length_pct" => { if let Ok(x) = v.parse() { self.wall_transition_length_pct = x; } }
+            "min_wall_width_pct" => { if let Ok(x) = v.parse() { self.min_wall_width_pct = x; } }
+            "slice_gap_closing_radius" => { if let Ok(x) = v.parse() { self.slice_gap_closing_radius = x; } }
+            "overhang_reverse" => { if let Ok(b) = v.parse() { self.overhang_reverse = b; } }
+            "overhang_reverse_threshold_pct" => { if let Ok(x) = v.parse() { self.overhang_reverse_threshold_pct = x; } }
+            "internal_solid_infill_pattern" => self.internal_solid_infill_pattern = match v {
+                "Monotonic" => SurfacePattern::Monotonic,
+                "MonotonicLine" => SurfacePattern::MonotonicLine,
+                "Rectilinear" => SurfacePattern::Rectilinear,
+                "Concentric" => SurfacePattern::Concentric,
+                _ => self.internal_solid_infill_pattern,
+            },
+            "infill_anchor_mm" => { if let Ok(x) = v.parse() { self.infill_anchor_mm = x; } }
+            "infill_anchor_max_mm" => { if let Ok(x) = v.parse() { self.infill_anchor_max_mm = x; } }
+            "slowdown_for_curled_perimeters" => { if let Ok(b) = v.parse() { self.slowdown_for_curled_perimeters = b; } }
+            "initial_layer_travel_speed_pct" => { if let Ok(x) = v.parse() { self.initial_layer_travel_speed_pct = x; } }
+            "gap_infill_accel" => { if let Ok(x) = v.parse() { self.gap_infill_accel = x; } }
+            "support_interface_pattern" => self.support_interface_pattern = match v {
+                "Auto" | "Hollow" => SupportInterfacePattern::Auto,
+                "Rectilinear" => SupportInterfacePattern::Rectilinear,
+                "Concentric" => SupportInterfacePattern::Concentric,
+                "RectilinearInterlaced" => SupportInterfacePattern::RectilinearInterlaced,
+                "Grid" | "RectilinearGrid" => SupportInterfacePattern::Grid,
+                _ => self.support_interface_pattern,
+            },
+            "support_interface_loop_pattern" => { if let Ok(b) = v.parse() { self.support_interface_loop_pattern = b; } }
+            "support_bottom_interface_spacing" => { if let Ok(x) = v.parse() { self.support_bottom_interface_spacing = x; } }
+            "support_object_first_layer_gap" => { if let Ok(x) = v.parse() { self.support_object_first_layer_gap = x; } }
+            "independent_support_layer_height" => { if let Ok(b) = v.parse() { self.independent_support_layer_height = b; } }
+            "support_expansion" => { if let Ok(x) = v.parse() { self.support_expansion = x; } }
+            "raft_first_layer_density" => { if let Ok(x) = v.parse() { self.raft_first_layer_density = x; } }
+            "raft_first_layer_expansion" => { if let Ok(x) = v.parse() { self.raft_first_layer_expansion = x; } }
+            "raft_expansion" => { if let Ok(x) = v.parse() { self.raft_expansion = x; } }
+            "support_interface_not_for_body" => { if let Ok(b) = v.parse() { self.support_interface_not_for_body = b; } }
+            "tree_support_top_rate" => { if let Ok(x) = v.parse() { self.tree_support_top_rate = x; } }
+            "tree_support_wall_count" => { if let Ok(x) = v.parse() { self.tree_support_wall_count = x; } }
+            "tree_support_adaptive_layer_height" => { if let Ok(b) = v.parse() { self.tree_support_adaptive_layer_height = b; } }
+            "support_ironing" => { if let Ok(b) = v.parse() { self.support_ironing = b; } }
+            "support_ironing_pattern" => self.support_ironing_pattern = match v {
+                "Rectilinear" => SupportIroningPattern::Rectilinear,
+                "Concentric" => SupportIroningPattern::Concentric,
+                "RectilinearInterlaced" => SupportIroningPattern::RectilinearInterlaced,
+                _ => self.support_ironing_pattern,
+            },
+            "support_ironing_flow_pct" => { if let Ok(x) = v.parse() { self.support_ironing_flow_pct = x; } }
+            "support_ironing_spacing" => { if let Ok(x) = v.parse() { self.support_ironing_spacing = x; } }
+            "skirt_start_angle_deg" => { if let Ok(x) = v.parse() { self.skirt_start_angle_deg = x; } }
+            "brim_type_outer_only" => { if let Ok(b) = v.parse() { self.brim_type_outer_only = b; } }
+            "timelapse_type_smooth" => { if let Ok(b) = v.parse() { self.timelapse_type_smooth = b; } }
+            "filename_format" => self.filename_format = unescape_ini_val(v),
+            "scarf_angle_threshold" => { if let Ok(x) = v.parse() { self.scarf_angle_threshold = x; } }
+            "scarf_steps" => { if let Ok(x) = v.parse() { self.scarf_steps = x; } }
+            "scarf_speed" => { if let Ok(x) = v.parse() { self.scarf_speed = x; } }
+            "scarf_flow_ratio" => { if let Ok(x) = v.parse() { self.scarf_flow_ratio = x; } }
+            "wall_transition_threshold_angle" => { if let Ok(x) = v.parse() { self.wall_transition_threshold_angle = x; } }
+            "min_feature_size_pct" => { if let Ok(x) = v.parse() { self.min_feature_size_pct = x; } }
+            "only_one_wall_first_layer" => { if let Ok(b) = v.parse() { self.only_one_wall_first_layer = b; } }
+            "extra_perimeters_on_overhangs" => { if let Ok(b) = v.parse() { self.extra_perimeters_on_overhangs = b; } }
+            "elephant_foot_compensation_layers" => { if let Ok(x) = v.parse() { self.elephant_foot_compensation_layers = x; } }
+            "xy_first_layer_compensation" => { if let Ok(x) = v.parse() { self.xy_first_layer_compensation = x; } }
+            "convert_holes_to_polyholes" => { if let Ok(b) = v.parse() { self.convert_holes_to_polyholes = b; } }
+            "ironing_pattern" => self.ironing_pattern = match v {
+                "Rectilinear" => IroningPattern::Rectilinear,
+                "Concentric" => IroningPattern::Concentric,
+                _ => self.ironing_pattern,
+            },
+            "ironing_angle" => { if let Ok(x) = v.parse() { self.ironing_angle = x; } }
+            "ironing_inset" => { if let Ok(x) = v.parse() { self.ironing_inset = x; } }
+            "fill_multiline" => { if let Ok(x) = v.parse() { self.fill_multiline = x; } }
+            "top_bottom_infill_wall_overlap_pct" => { if let Ok(x) = v.parse() { self.top_bottom_infill_wall_overlap_pct = x; } }
+            "infill_rotate_angle" => { if let Ok(x) = v.parse() { self.infill_rotate_angle = x; } }
+            "detect_narrow_internal_solid_infill" => { if let Ok(b) = v.parse() { self.detect_narrow_internal_solid_infill = b; } }
+            "filter_out_gap_fill" => { if let Ok(x) = v.parse() { self.filter_out_gap_fill = x; } }
+            "slow_down_layers" => { if let Ok(x) = v.parse() { self.slow_down_layers = x; } }
+            "travel_speed_z" => { if let Ok(x) = v.parse() { self.travel_speed_z = x; } }
+            "internal_solid_infill_accel" => { if let Ok(x) = v.parse() { self.internal_solid_infill_accel = x; } }
+            "first_layer_jerk" => { if let Ok(x) = v.parse() { self.first_layer_jerk = x; } }
+            "wipe_tower_rotation_angle" => { if let Ok(x) = v.parse() { self.wipe_tower_rotation_angle = x; } }
+            "wipe_tower_cone_angle" => { if let Ok(x) = v.parse() { self.wipe_tower_cone_angle = x; } }
+            "wipe_tower_max_purge_speed" => { if let Ok(x) = v.parse() { self.wipe_tower_max_purge_speed = x; } }
+            "flush_multiplier" => { if let Ok(x) = v.parse() { self.flush_multiplier = x; } }
+            "flush_into_objects" => { if let Ok(b) = v.parse() { self.flush_into_objects = b; } }
+            "enable_filament_ramming" => { if let Ok(b) = v.parse() { self.enable_filament_ramming = b; } }
+            "interlocking_beam" => { if let Ok(b) = v.parse() { self.interlocking_beam = b; } }
+            "interlocking_beam_width" => { if let Ok(x) = v.parse() { self.interlocking_beam_width = x; } }
+            "interlocking_beam_layer_count" => { if let Ok(x) = v.parse() { self.interlocking_beam_layer_count = x; } }
+            "skirt_type" => self.skirt_type = match v {
+                "Combined" => SkirtType::Combined,
+                "PerObject" => SkirtType::PerObject,
+                _ => self.skirt_type,
+            },
+            "min_skirt_length" => { if let Ok(x) = v.parse() { self.min_skirt_length = x; } }
+            "brim_type" => self.brim_type = match v {
+                "Auto" => BrimType::Auto,
+                "OuterOnly" => BrimType::OuterOnly,
+                "InnerOnly" => BrimType::InnerOnly,
+                "OuterAndInner" => BrimType::OuterAndInner,
+                "NoBrim" => BrimType::NoBrim,
+                _ => self.brim_type,
+            },
+            "slicing_mode" => self.slicing_mode = match v {
+                "Regular" => SlicingMode::Regular,
+                "EvenOdd" => SlicingMode::EvenOdd,
+                "CloseHoles" => SlicingMode::CloseHoles,
+                _ => self.slicing_mode,
+            },
+            "label_objects" => self.label_objects = match v {
+                "Disabled" => LabelObjectsMode::Disabled,
+                "OctoPrint" => LabelObjectsMode::OctoPrint,
+                "Firmware" => LabelObjectsMode::Firmware,
+                _ => self.label_objects,
+            },
+            "verbose_gcode" => { if let Ok(b) = v.parse() { self.verbose_gcode = b; } }
+            "gcode_add_line_number" => { if let Ok(b) = v.parse() { self.gcode_add_line_number = b; } }
+            _ => {}
+        }
+    }
+
+    pub fn differs_from(&self, other: &Self) -> bool {
+        let mut a = String::new();
+        let mut b = String::new();
+        self.serialize_fields(&mut a);
+        other.serialize_fields(&mut b);
+        a != b
+    }
+
+    pub fn serialize_overrides(processes: &[Self]) -> String {
+        use std::fmt::Write as _;
+        let defaults = Self::presets();
+        let mut out = String::from("# FerriSlicer global process overrides\n");
+        for p in processes {
+            let is_mod = defaults
+                .iter()
+                .find(|d| d.name == p.name)
+                .map_or(true, |d| p.differs_from(d));
+            if !is_mod {
+                continue;
+            }
+            let _ = writeln!(out, "\n[{}]", p.name);
+            p.serialize_fields(&mut out);
+        }
+        out
+    }
+
+    pub fn apply_overrides_str(processes: &mut Vec<Self>, text: &str) {
+        let mut cur_idx: Option<usize> = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                cur_idx = Some(
+                    if let Some(idx) = processes.iter().position(|p| p.name == name) {
+                        idx
+                    } else {
+                        let mut custom = Self::presets().remove(2);
+                        custom.name = name.to_string();
+                        processes.push(custom);
+                        processes.len() - 1
+                    },
+                );
+                continue;
+            }
+            let Some(idx) = cur_idx else { continue };
+            let Some((k, v)) = line.split_once('=') else { continue };
+            processes[idx].apply_field(k, v);
+        }
+    }
+
+    pub fn load_overrides_into(processes: &mut Vec<Self>) {
+        if let Some(path) = processes_overrides_path() {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                Self::apply_overrides_str(processes, &text);
+            }
+        }
+    }
+
+    pub fn save_overrides(processes: &[Self]) {
+        if let Some(path) = processes_overrides_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, Self::serialize_overrides(processes));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2792,5 +3836,34 @@ mod tests {
         assert!((orig_f.nozzle_temp - 248.0).abs() < 0.01);
         assert!((copy_f.nozzle_temp - 255.0).abs() < 0.01);
         assert_eq!(copy_f.material, "PETG");
+    }
+
+    #[test]
+    fn process_overrides_and_copy_roundtrip_cleanly() {
+        let mut procs = ProcessProfile::presets();
+        procs[2].layer_height = 0.16;
+        procs[2].wall_loops = 4;
+        procs[2].sparse_infill_pattern = InfillPattern::Crosshatch;
+
+        let mut custom = procs[2].clone();
+        custom.name = "0.16mm Custom Strong".to_string();
+        custom.sparse_infill_density = 35.0;
+        procs.push(custom);
+
+        let ini = ProcessProfile::serialize_overrides(&procs);
+        assert!(ini.contains("[0.20mm Standard]"));
+        assert!(ini.contains("[0.16mm Custom Strong]"));
+        assert!(!ini.contains("[0.28mm Extra Draft]"));
+
+        let mut reloaded = ProcessProfile::presets();
+        ProcessProfile::apply_overrides_str(&mut reloaded, &ini);
+        assert!((reloaded[2].layer_height - 0.16).abs() < 0.001);
+        assert_eq!(reloaded[2].wall_loops, 4);
+        assert_eq!(reloaded[2].sparse_infill_pattern, InfillPattern::Crosshatch);
+        let custom_reloaded = reloaded
+            .iter()
+            .find(|p| p.name == "0.16mm Custom Strong")
+            .expect("custom process copy reloaded");
+        assert!((custom_reloaded.sparse_infill_density - 35.0).abs() < 0.01);
     }
 }

@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Errors that can occur when loading or validating 3D meshes.
 #[derive(Debug, Error)]
@@ -955,6 +956,322 @@ fn load_3mf(path: &Path) -> Result<Mesh, MeshError> {
     Mesh::from_triangles(all_tris)
 }
 
+/// A full 3MF project bundle (multiple separated scene objects + optional FerriSlicer project metadata).
+#[derive(Debug, Clone)]
+pub struct Project3mf {
+    pub objects: Vec<SceneObject>,
+    pub metadata_ini: Option<String>,
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Save a complete FerriSlicer project as a standards-compliant `.3mf` archive containing
+/// `3D/3dmodel.model` (readable by OrcaSlicer, PrusaSlicer, Blender, etc.) and
+/// `Metadata/ferrislicer_project.ini` (preserving active printer, filament, process & transforms).
+pub fn save_project_3mf(
+    path: &Path,
+    objects: &[SceneObject],
+    metadata_ini: &str,
+) -> Result<(), MeshError> {
+    let file = File::create(path)?;
+    let mut zip = ZipWriter::new(BufWriter::new(file));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    // 1. [Content_Types].xml
+    zip.start_file("[Content_Types].xml", opts)
+        .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+  <Default Extension="ini" ContentType="text/plain"/>
+</Types>
+"#,
+    )?;
+
+    // 2. _rels/.rels
+    zip.start_file("_rels/.rels", opts)
+        .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>
+"#,
+    )?;
+
+    // 3. 3D/3dmodel.model (each SceneObject as its own <object> + <build><item>)
+    zip.start_file("3D/3dmodel.model", opts)
+        .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+    zip.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <metadata name="Application">FerriSlicer 0.0.1</metadata>
+  <resources>
+"#,
+    )?;
+
+    for (idx, obj) in objects.iter().enumerate() {
+        let obj_id = idx + 1;
+        let escaped_name = xml_escape(&obj.name);
+        writeln!(
+            zip,
+            "    <object id=\"{obj_id}\" name=\"{escaped_name}\" type=\"model\">\n      <mesh>\n        <vertices>"
+        )?;
+        // Deduplicate vertices per object for compact 3MF size
+        let mut vert_map: HashMap<(i32, i32, i32), usize> =
+            HashMap::with_capacity(obj.mesh.triangles.len());
+        let mut verts: Vec<Vec3> = Vec::with_capacity(obj.mesh.triangles.len());
+        let mut tri_indices: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(obj.mesh.triangles.len());
+        let mut intern = |v: Vec3| -> usize {
+            let key = (
+                (v.x * 1000.0).round() as i32,
+                (v.y * 1000.0).round() as i32,
+                (v.z * 1000.0).round() as i32,
+            );
+            if let Some(&id) = vert_map.get(&key) {
+                id
+            } else {
+                let id = verts.len();
+                verts.push(v);
+                vert_map.insert(key, id);
+                id
+            }
+        };
+        for t in &obj.mesh.triangles {
+            let i0 = intern(t.v0);
+            let i1 = intern(t.v1);
+            let i2 = intern(t.v2);
+            tri_indices.push((i0, i1, i2));
+        }
+        for v in &verts {
+            writeln!(
+                zip,
+                "          <vertex x=\"{:.4}\" y=\"{:.4}\" z=\"{:.4}\"/>",
+                v.x, v.y, v.z
+            )?;
+        }
+        zip.write_all(b"        </vertices>\n        <triangles>\n")?;
+        for (i0, i1, i2) in tri_indices {
+            writeln!(
+                zip,
+                "          <triangle v1=\"{i0}\" v2=\"{i1}\" v3=\"{i2}\"/>"
+            )?;
+        }
+        zip.write_all(b"        </triangles>\n      </mesh>\n    </object>\n")?;
+    }
+
+    zip.write_all(b"  </resources>\n  <build>\n")?;
+    for (idx, obj) in objects.iter().enumerate() {
+        let obj_id = idx + 1;
+        let p = obj.transform.position;
+        let s = obj.transform.scale;
+        // Standard 3MF 3x4 affine transform matrix (row-major 12 floats)
+        writeln!(
+            zip,
+            "    <item objectid=\"{obj_id}\" transform=\"{:.4} 0 0 0 {:.4} 0 0 0 {:.4} {:.4} {:.4} {:.4}\"/>",
+            s.x, s.y, s.z, p.x, p.y, p.z
+        )?;
+    }
+    zip.write_all(b"  </build>\n</model>\n")?;
+
+    // 4. Metadata/ferrislicer_project.ini (project settings + per-object transforms/colors)
+    zip.start_file("Metadata/ferrislicer_project.ini", opts)
+        .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+    zip.write_all(metadata_ini.as_bytes())?;
+
+    zip.finish()
+        .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+    Ok(())
+}
+
+/// Load a `.3mf` file as a full project: extracts each `<object>` separately AND reads
+/// `Metadata/ferrislicer_project.ini` if present.
+pub fn load_project_3mf(path: &Path) -> Result<Project3mf, MeshError> {
+    let file = File::open(path)?;
+    let mut archive =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+
+    let mut xml_contents = Vec::new();
+    let mut metadata_ini: Option<String> = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| MeshError::Invalid3mf(e.to_string()))?;
+        let name = entry
+            .name()
+            .map_err(|e| MeshError::Invalid3mf(e.to_string()))?
+            .to_string();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".model") {
+            let mut content = String::new();
+            entry.read_to_string(&mut content)?;
+            xml_contents.push(content);
+        } else if lower.ends_with("ferrislicer_project.ini") {
+            let mut content = String::new();
+            entry.read_to_string(&mut content)?;
+            metadata_ini = Some(content);
+        }
+    }
+
+    if xml_contents.is_empty() {
+        return Err(MeshError::Invalid3mf(
+            "No .model XML entry found inside 3MF archive".to_string(),
+        ));
+    }
+
+    let fallback_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Model")
+        .to_string();
+
+    let mut objects = Vec::new();
+    let mut next_id = 1usize;
+
+    for xml in &xml_contents {
+        let mut reader = Reader::from_str(xml);
+        let mut verts: Vec<Vec3> = Vec::new();
+        let mut obj_tris: Vec<Triangle> = Vec::new();
+        let mut cur_name: Option<String> = None;
+        let mut in_mesh = false;
+        let mut buf = Vec::new();
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(ref e)) => {
+                    let tag = e.local_name();
+                    match tag.as_ref() {
+                        "object" => {
+                            cur_name = None;
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == "name" {
+                                    cur_name = Some(attr.value.to_string());
+                                }
+                            }
+                        }
+                        "mesh" => {
+                            in_mesh = true;
+                            verts.clear();
+                            obj_tris.clear();
+                        }
+                        "vertex" if in_mesh => {
+                            let (mut x, mut y, mut z) = (0.0_f32, 0.0_f32, 0.0_f32);
+                            for attr in e.attributes().flatten() {
+                                let val = attr.value.as_ref();
+                                match attr.key.as_ref() {
+                                    "x" => x = val.parse().unwrap_or(0.0),
+                                    "y" => y = val.parse().unwrap_or(0.0),
+                                    "z" => z = val.parse().unwrap_or(0.0),
+                                    _ => {}
+                                }
+                            }
+                            verts.push(Vec3::new(x, y, z));
+                        }
+                        "triangle" if in_mesh => {
+                            let (mut v1, mut v2, mut v3) = (0usize, 0usize, 0usize);
+                            for attr in e.attributes().flatten() {
+                                let val = attr.value.as_ref();
+                                match attr.key.as_ref() {
+                                    "v1" => v1 = val.parse().unwrap_or(0),
+                                    "v2" => v2 = val.parse().unwrap_or(0),
+                                    "v3" => v3 = val.parse().unwrap_or(0),
+                                    _ => {}
+                                }
+                            }
+                            if v1 < verts.len() && v2 < verts.len() && v3 < verts.len() {
+                                obj_tris.push(Triangle::new(verts[v1], verts[v2], verts[v3]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Empty(ref e)) => {
+                    let tag = e.local_name();
+                    if in_mesh && tag.as_ref() == "vertex" {
+                        let (mut x, mut y, mut z) = (0.0_f32, 0.0_f32, 0.0_f32);
+                        for attr in e.attributes().flatten() {
+                            let val = attr.value.as_ref();
+                            match attr.key.as_ref() {
+                                "x" => x = val.parse().unwrap_or(0.0),
+                                "y" => y = val.parse().unwrap_or(0.0),
+                                "z" => z = val.parse().unwrap_or(0.0),
+                                _ => {}
+                            }
+                        }
+                        verts.push(Vec3::new(x, y, z));
+                    } else if in_mesh && tag.as_ref() == "triangle" {
+                        let (mut v1, mut v2, mut v3) = (0usize, 0usize, 0usize);
+                        for attr in e.attributes().flatten() {
+                            let val = attr.value.as_ref();
+                            match attr.key.as_ref() {
+                                "v1" => v1 = val.parse().unwrap_or(0),
+                                "v2" => v2 = val.parse().unwrap_or(0),
+                                "v3" => v3 = val.parse().unwrap_or(0),
+                                _ => {}
+                            }
+                        }
+                        if v1 < verts.len() && v2 < verts.len() && v3 < verts.len() {
+                            obj_tris.push(Triangle::new(verts[v1], verts[v2], verts[v3]));
+                        }
+                    }
+                }
+                Ok(Event::End(ref e)) => {
+                    if e.local_name().as_ref() == "mesh" && in_mesh {
+                        in_mesh = false;
+                        if !obj_tris.is_empty() {
+                            if let Ok(mut mesh) = Mesh::from_triangles(std::mem::take(&mut obj_tris)) {
+                                mesh.fix_winding();
+                                let name = cur_name
+                                    .clone()
+                                    .unwrap_or_else(|| format!("{fallback_stem}_{next_id}"));
+                                objects.push(SceneObject {
+                                    id: next_id,
+                                    name,
+                                    mesh,
+                                    transform: Transform::default(),
+                                    visible: true,
+                                    color: [79, 156, 249],
+                                    filament_slot: 0,
+                                });
+                                next_id += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => return Err(MeshError::Invalid3mf(e.to_string())),
+                _ => {}
+            }
+            buf.clear();
+        }
+    }
+
+    if objects.is_empty() {
+        return Err(MeshError::EmptyMesh);
+    }
+
+    Ok(Project3mf {
+        objects,
+        metadata_ini,
+    })
+}
+
 // =============================================================================
 // Procedural CAD-Style Models & Calibration Test Geometry
 // =============================================================================
@@ -1306,5 +1623,45 @@ mod tests {
             rot2.x.abs() < 1.0 && rot2.y.abs() < 1.0,
             "Flipped boat should return upright on its hull, got rot={rot2:?} (contact={contact2})"
         );
+    }
+
+    #[test]
+    fn project_3mf_save_and_load_roundtrip_preserves_objects_and_metadata() {
+        let cube = SceneObject {
+            id: 1,
+            name: "CubeA".to_string(),
+            mesh: make_calibration_cube(16.0),
+            transform: Transform {
+                position: Vec3::new(-20.0, 10.0, 0.0),
+                ..Transform::default()
+            },
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let cyl = SceneObject {
+            id: 2,
+            name: "RingB".to_string(),
+            mesh: make_cylinder_part(10.0, 12.0),
+            transform: Transform {
+                position: Vec3::new(25.0, -5.0, 0.0),
+                ..Transform::default()
+            },
+            visible: true,
+            color: [56, 189, 248],
+            filament_slot: 0,
+        };
+        let tmp = std::env::temp_dir().join("ferrislicer_test_project.3mf");
+        let meta = "[project]\nprinter=Artillery|Sidewinder X3 Pro\n[process]\nlayer_height=0.16\n";
+        save_project_3mf(&tmp, &[cube, cyl], meta).expect("save 3mf project");
+
+        let loaded = load_project_3mf(&tmp).expect("load 3mf project");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded.objects.len(), 2);
+        assert_eq!(loaded.objects[0].name, "CubeA");
+        assert_eq!(loaded.objects[1].name, "RingB");
+        assert!(loaded.objects[0].mesh.triangles.len() >= 12);
+        let ini = loaded.metadata_ini.expect("metadata ini preserved");
+        assert!(ini.contains("layer_height=0.16"));
     }
 }

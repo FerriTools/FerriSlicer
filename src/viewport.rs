@@ -231,7 +231,7 @@ impl Default for ViewportSettings {
             viewport_theme: ViewportTheme::FollowUi,
             preview_scheme: PreviewColorScheme::LineType,
             feature_visible: [
-                true, true, true, true, true, true, true, true, true, true, false,
+                true, true, true, true, true, true, true, true, true, true, true, false,
             ],
             current_layer: 0,
             current_move_frac: 1.0,
@@ -1237,6 +1237,236 @@ fn compute_preview_key(
     hasher.finish()
 }
 
+/// Fast edge-function Z-buffered triangle rasterizer for volumetric 3D toolpath beads.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_tri_z(
+    pixels: &mut [Color32],
+    z_buf: &mut [f32],
+    w: usize,
+    h: usize,
+    p0: Pos2,
+    d0: f32,
+    mut p1: Pos2,
+    mut d1: f32,
+    mut p2: Pos2,
+    mut d2: f32,
+    color: Color32,
+) {
+    let mut area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    if area < 0.0 {
+        std::mem::swap(&mut p1, &mut p2);
+        std::mem::swap(&mut d1, &mut d2);
+        area = -area;
+    }
+    let min_x = p0.x.min(p1.x).min(p2.x).floor().max(0.0) as i32;
+    let max_x = p0.x.max(p1.x).max(p2.x).ceil().min((w as f32) - 1.0) as i32;
+    let min_y = p0.y.min(p1.y).min(p2.y).floor().max(0.0) as i32;
+    let max_y = p0.y.max(p1.y).max(p2.y).ceil().min((h as f32) - 1.0) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let e12_dx = p2.x - p1.x;
+    let e12_dy = p2.y - p1.y;
+    let e20_dx = p0.x - p2.x;
+    let e20_dy = p0.y - p2.y;
+    let e01_dx = p1.x - p0.x;
+    let e01_dy = p1.y - p0.y;
+
+    for iy in min_y..=max_y {
+        let py = iy as f32 + 0.5;
+        let row_off = iy as usize * w;
+        for ix in min_x..=max_x {
+            let px = ix as f32 + 0.5;
+            let w0 = e12_dx * (py - p1.y) - e12_dy * (px - p1.x);
+            if w0 < -1e-4 {
+                continue;
+            }
+            let w1 = e20_dx * (py - p2.y) - e20_dy * (px - p2.x);
+            if w1 < -1e-4 {
+                continue;
+            }
+            let w2 = e01_dx * (py - p0.y) - e01_dy * (px - p0.x);
+            if w2 < -1e-4 {
+                continue;
+            }
+            let depth = (w0 * d0 + w1 * d1 + w2 * d2) * inv_area;
+            let idx = row_off + ix as usize;
+            if depth < z_buf[idx] {
+                z_buf[idx] = depth;
+                pixels[idx] = color;
+            }
+        }
+    }
+}
+
+#[inline]
+fn shade_rgb(base: Color32, factor: f32) -> Color32 {
+    let f = factor.clamp(0.18, 1.15);
+    Color32::from_rgb(
+        ((base.r() as f32 * f).round()).clamp(0.0, 255.0) as u8,
+        ((base.g() as f32 * f).round()).clamp(0.0, 255.0) as u8,
+        ((base.b() as f32 * f).round()).clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Rasterize one solid 3D extrusion bead (top ribbon + camera-facing shaded vertical wall)
+/// into the cached Z-buffer so outer walls cleanly occlude interior walls/infill like OrcaSlicer.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_extrusion_bead_z(
+    pixels: &mut [Color32],
+    z_buf: &mut [f32],
+    w: usize,
+    h: usize,
+    proj: &CameraProjector,
+    from: crate::slicer::Pt2,
+    to: crate::slicer::Pt2,
+    z_top: f32,
+    layer_height: f32,
+    seg_width: f32,
+    base_color: Color32,
+    layer_idx: usize,
+    depth_bias: f32,
+) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1e-6 {
+        return;
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    let tx = dx * inv_len;
+    let ty = dy * inv_len;
+    let px = -ty;
+    let py = tx;
+
+    // Slight overlap (0.54w, 1.08h) guarantees watertight solid plastic walls with zero pinholes
+    let hw = (seg_width * 0.54).clamp(0.18, 0.48);
+    let z_bot = (z_top - layer_height * 1.08).max(0.0);
+
+    let mid = Vec3::new(
+        (from.x + to.x) * 0.5,
+        (from.y + to.y) * 0.5,
+        (z_top + z_bot) * 0.5,
+    );
+    let vx = proj.eye.x - mid.x;
+    let vy = proj.eye.y - mid.y;
+    let side_sign = if vx * px + vy * py >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let sx = px * side_sign * hw;
+    let sy = py * side_sign * hw;
+
+    // Project 4 top corners + 2 bottom corners on the camera-facing side
+    let (Some((a_out, da_out)), Some((a_in, da_in)), Some((b_out, db_out)), Some((b_in, db_in))) = (
+        proj.project(Vec3::new(from.x + sx, from.y + sy, z_top)),
+        proj.project(Vec3::new(from.x - sx, from.y - sy, z_top)),
+        proj.project(Vec3::new(to.x + sx, to.y + sy, z_top)),
+        proj.project(Vec3::new(to.x - sx, to.y - sy, z_top)),
+    ) else {
+        return;
+    };
+    let (Some((mut a_bot, da_bot)), Some((mut b_bot, db_bot))) = (
+        proj.project(Vec3::new(from.x + sx, from.y + sy, z_bot)),
+        proj.project(Vec3::new(to.x + sx, to.y + sy, z_bot)),
+    ) else {
+        return;
+    };
+
+    // Quick viewport frustum reject
+    let wf = w as f32;
+    let hf = h as f32;
+    if (a_out.x < -4.0 && b_out.x < -4.0 && a_in.x < -4.0 && b_in.x < -4.0)
+        || (a_out.x > wf + 4.0 && b_out.x > wf + 4.0 && a_in.x > wf + 4.0 && b_in.x > wf + 4.0)
+        || (a_out.y < -4.0 && b_out.y < -4.0 && a_bot.y < -4.0 && b_bot.y < -4.0)
+        || (a_out.y > hf + 4.0 && b_out.y > hf + 4.0 && a_bot.y > hf + 4.0 && b_bot.y > hf + 4.0)
+    {
+        return;
+    }
+
+    // Studio 3-point directional lighting (key upper-front-left + soft fill + subtle layer groove)
+    let layer_mod = if layer_idx % 2 == 0 { 1.02_f32 } else { 0.96_f32 };
+    let nx = px * side_sign;
+    let ny = py * side_sign;
+    let nz = 0.24_f32;
+    let n_inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+    let nx = nx * n_inv;
+    let ny = ny * n_inv;
+    let nz = nz * n_inv;
+
+    let key = (nx * 0.42 - ny * 0.56 + nz * 0.71).max(0.0);
+    let fill = (-nx * 0.64 + ny * 0.46 + nz * 0.61).max(0.0);
+    let side_color = shade_rgb(base_color, (0.36 + 0.54 * key + 0.18 * fill) * layer_mod);
+    let top_color = shade_rgb(base_color, 0.94 * layer_mod);
+
+    // Guarantee minimum 1.35px vertical screen height on side wall so zoomed-out layers stay solid
+    if (a_bot.y - a_out.y).abs() < 1.35 {
+        a_bot.y = a_out.y + 1.35;
+    }
+    if (b_bot.y - b_out.y).abs() < 1.35 {
+        b_bot.y = b_out.y + 1.35;
+    }
+
+    // 1. Camera-facing vertical side wall (2 tris)
+    rasterize_tri_z(
+        pixels,
+        z_buf,
+        w,
+        h,
+        a_out,
+        da_out + depth_bias,
+        b_out,
+        db_out + depth_bias,
+        b_bot,
+        db_bot + depth_bias,
+        side_color,
+    );
+    rasterize_tri_z(
+        pixels,
+        z_buf,
+        w,
+        h,
+        a_out,
+        da_out + depth_bias,
+        b_bot,
+        db_bot + depth_bias,
+        a_bot,
+        da_bot + depth_bias,
+        side_color,
+    );
+
+    // 2. Top horizontal extrusion surface (2 tris)
+    rasterize_tri_z(
+        pixels,
+        z_buf,
+        w,
+        h,
+        a_out,
+        da_out + depth_bias,
+        a_in,
+        da_in + depth_bias,
+        b_in,
+        db_in + depth_bias,
+        top_color,
+    );
+    rasterize_tri_z(
+        pixels,
+        z_buf,
+        w,
+        h,
+        a_out,
+        da_out + depth_bias,
+        b_in,
+        db_in + depth_bias,
+        b_out,
+        db_out + depth_bias,
+        top_color,
+    );
+}
+
 /// Fast Z-buffered line rasterizer into the cached Preview texture buffer.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1363,11 +1593,17 @@ fn draw_sliced_toolpaths(
 
         for li in (0..max_layer).step_by(stride) {
             let layer = &slice.layers[li];
-            let fade = 0.48 + 0.48 * (li as f32 / (max_layer.max(1) as f32));
             let lz = layer.z;
             for seg in &layer.segments {
-                if seg.kind == FeatureKind::Travel
-                    || !is_feature_visible(seg.kind, &vp.feature_visible)
+                // During active orbit, draw outer shell/surface/support on lower layers so interior
+                // walls/infill don't bleed through and orbiting stays 120 FPS.
+                if matches!(
+                    seg.kind,
+                    FeatureKind::Travel
+                        | FeatureKind::InnerWall
+                        | FeatureKind::SparseInfill
+                        | FeatureKind::SolidInfill
+                ) || !is_feature_visible(seg.kind, &vp.feature_visible)
                 {
                     continue;
                 }
@@ -1386,12 +1622,14 @@ fn draw_sliced_toolpaths(
                     max_speed,
                     max_flow,
                 );
-                let c = Color32::from_rgb(
-                    (base.r() as f32 * fade) as u8,
-                    (base.g() as f32 * fade) as u8,
-                    (base.b() as f32 * fade) as u8,
-                );
-                push_quad(&mut gpu_mesh, p0, p1, 0.85, c);
+                let dx = seg.to.x - seg.from.x;
+                let dy = seg.to.y - seg.from.y;
+                let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+                let nx = -dy / len;
+                let ny = dx / len;
+                let shade = 0.55 + 0.40 * (nx * 0.42 - ny * 0.56).abs();
+                let c = shade_rgb(base, shade);
+                push_quad(&mut gpu_mesh, p0, p1, 1.05, c);
             }
         }
 
@@ -1443,95 +1681,99 @@ fn draw_sliced_toolpaths(
         let z_buf = &mut vp.preview_cache.z_buf;
         let pixels = &mut vp.preview_cache.pixels;
 
-        // Adaptive layer stride during active drag if segment count is huge
-        let total_segs: usize = slice.layers[..=max_layer]
-            .iter()
-            .map(|l| l.segments.len())
-            .sum();
-        let stride = if is_dragging && total_segs > 90_000 {
-            3
-        } else if is_dragging && total_segs > 40_000 {
-            2
-        } else if max_layer > 180 && total_segs > 120_000 {
-            2
-        } else {
-            1
-        };
-
-        for li in (0..max_layer).step_by(stride) {
+        // Render EVERY layer (stride = 1) as solid volumetric 3D beads when idle!
+        for li in 0..max_layer {
             let layer = &slice.layers[li];
-            let fade = 0.48 + 0.48 * (li as f32 / (max_layer.max(1) as f32));
             let lz = layer.z;
+            let lh = layer.layer_height.max(0.06);
             for seg in &layer.segments {
                 if seg.kind == FeatureKind::Travel
                     || !is_feature_visible(seg.kind, &vp.feature_visible)
                 {
                     continue;
                 }
-                let (Some((p0, d0)), Some((p1, d1))) = (
-                    proj.project(Vec3::new(seg.from.x, seg.from.y, lz)),
-                    proj.project(Vec3::new(seg.to.x, seg.to.y, lz)),
-                ) else {
-                    continue;
-                };
                 let base = segment_color(
                     seg.kind,
                     seg.speed_mm_s,
                     seg.flow_mm3_s,
-                    layer.layer_height,
+                    lh,
                     vp.preview_scheme,
                     max_speed,
                     max_flow,
                 );
-                let c = Color32::from_rgb(
-                    (base.r() as f32 * fade) as u8,
-                    (base.g() as f32 * fade) as u8,
-                    (base.b() as f32 * fade) as u8,
+                let seg_w = (seg.flow_mm3_s / (seg.speed_mm_s.max(1.0) * lh)).clamp(0.36, 0.85);
+                // Slight depth bias on interior features so they never z-fight through OuterWall
+                let depth_bias = match seg.kind {
+                    FeatureKind::InnerWall
+                    | FeatureKind::SparseInfill
+                    | FeatureKind::SolidInfill => 0.25,
+                    _ => 0.0,
+                };
+                rasterize_extrusion_bead_z(
+                    pixels,
+                    z_buf,
+                    w,
+                    h,
+                    &proj,
+                    seg.from,
+                    seg.to,
+                    lz,
+                    lh,
+                    seg_w,
+                    base,
+                    li,
+                    depth_bias,
                 );
-                rasterize_line_z(pixels, z_buf, w, h, p0, d0, p1, d1, c, false);
             }
         }
 
-        // Active top layer up to current_move_frac (crisp 2px thickness with slight Z bias to sit on top)
+        // Active top cut layer up to current_move_frac (solid volumetric beads with crisp top bias)
         let active_layer = &slice.layers[max_layer];
         let seg_limit = ((active_layer.segments.len() as f32
             * vp.current_move_frac.clamp(0.02, 1.0))
         .ceil() as usize)
             .min(active_layer.segments.len());
         let az = active_layer.z;
+        let alh = active_layer.layer_height.max(0.06);
 
         for seg in active_layer.segments.iter().take(seg_limit) {
             if !is_feature_visible(seg.kind, &vp.feature_visible) {
                 continue;
             }
-            let (Some((p0, d0)), Some((p1, d1))) = (
-                proj.project(Vec3::new(seg.from.x, seg.from.y, az)),
-                proj.project(Vec3::new(seg.to.x, seg.to.y, az)),
-            ) else {
-                continue;
-            };
             let c = segment_color(
                 seg.kind,
                 seg.speed_mm_s,
                 seg.flow_mm3_s,
-                active_layer.layer_height,
+                alh,
                 vp.preview_scheme,
                 max_speed,
                 max_flow,
             );
-            let thick = seg.kind != FeatureKind::Travel;
-            rasterize_line_z(
-                pixels,
-                z_buf,
-                w,
-                h,
-                p0,
-                d0 - 0.15,
-                p1,
-                d1 - 0.15,
-                c,
-                thick,
-            );
+            if seg.kind == FeatureKind::Travel {
+                if let (Some((p0, d0)), Some((p1, d1))) = (
+                    proj.project(Vec3::new(seg.from.x, seg.from.y, az)),
+                    proj.project(Vec3::new(seg.to.x, seg.to.y, az)),
+                ) {
+                    rasterize_line_z(pixels, z_buf, w, h, p0, d0 - 0.20, p1, d1 - 0.20, c, false);
+                }
+            } else {
+                let seg_w = (seg.flow_mm3_s / (seg.speed_mm_s.max(1.0) * alh)).clamp(0.36, 0.85);
+                rasterize_extrusion_bead_z(
+                    pixels,
+                    z_buf,
+                    w,
+                    h,
+                    &proj,
+                    seg.from,
+                    seg.to,
+                    az,
+                    alh,
+                    seg_w,
+                    c,
+                    max_layer,
+                    -0.18,
+                );
+            }
         }
 
         let image = ColorImage {

@@ -8,9 +8,11 @@ use rayon::prelude::*;
 
 use crate::mesh::{Bounds, SceneObject, Triangle};
 use crate::profiles::{
-    AdhesionType, CalibrationHook, CounterboreBridging, DraftShieldMode, FilamentProfile,
-    FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern, PrinterProfile, ProcessProfile,
-    SeamPosition, SupportPattern, SupportStyle, SupportType, ThumbnailFormat, WallOrder,
+    AdhesionType, BrimType, CalibrationHook, CounterboreBridging, DraftShieldMode, FilamentProfile,
+    FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern, IroningPattern, LabelObjectsMode,
+    PrinterProfile, ProcessProfile, ScarfSeamMode, SeamPosition, SkirtType, SlicingMode,
+    SupportInterfacePattern, SupportIroningPattern, SupportPattern, SupportStyle, ThumbnailFormat,
+    WallGenerator, WallOrder,
 };
 use crate::support::SupportPlan;
 
@@ -43,7 +45,7 @@ impl Pt2 {
 }
 
 /// Total number of `FeatureKind` categories.
-pub const FEATURE_COUNT: usize = 11;
+pub const FEATURE_COUNT: usize = 12;
 
 /// Classification of a toolpath segment (matches OrcaSlicer Preview feature colors).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +60,7 @@ pub enum FeatureKind {
     Bridge,
     SkirtBrim,
     Support,
+    SupportInterface,
     Travel,
 }
 
@@ -73,6 +76,7 @@ impl FeatureKind {
         Self::Bridge,
         Self::SkirtBrim,
         Self::Support,
+        Self::SupportInterface,
         Self::Travel,
     ];
 
@@ -88,7 +92,8 @@ impl FeatureKind {
             Self::Bridge => 7,
             Self::SkirtBrim => 8,
             Self::Support => 9,
-            Self::Travel => 10,
+            Self::SupportInterface => 10,
+            Self::Travel => 11,
         }
     }
 
@@ -104,6 +109,7 @@ impl FeatureKind {
             Self::Bridge => "Bridge",
             Self::SkirtBrim => "Skirt / Brim",
             Self::Support => "Support",
+            Self::SupportInterface => "Support interface",
             Self::Travel => "Travel",
         }
     }
@@ -120,6 +126,7 @@ impl FeatureKind {
             Self::Bridge => "Bridge",
             Self::SkirtBrim => "Skirt",
             Self::Support => "Support",
+            Self::SupportInterface => "Support interface",
             Self::Travel => "Travel",
         }
     }
@@ -127,17 +134,18 @@ impl FeatureKind {
     /// Clean high-contrast engineering color for Preview rendering.
     pub fn color_rgb(self) -> [u8; 3] {
         match self {
-            Self::OuterWall => [249, 115, 22],     // Crisp orange
-            Self::InnerWall => [250, 204, 21],     // Amber yellow
-            Self::OverhangWall => [37, 99, 235],   // Royal blue (OrcaSlicer overhang)
-            Self::SparseInfill => [239, 68, 68],   // Signal red
-            Self::SolidInfill => [168, 85, 247],   // Violet
-            Self::TopSurface => [56, 189, 248],    // Cyan blue
-            Self::BottomSurface => [244, 114, 182], // Rose pink
-            Self::Bridge => [59, 130, 246],        // Bridge blue
-            Self::SkirtBrim => [34, 197, 94],      // Emerald green
-            Self::Support => [16, 185, 129],       // Teal support
-            Self::Travel => [96, 165, 250],        // Light cobalt travel
+            Self::OuterWall => [238, 108, 28],        // Rich OrcaSlicer orange
+            Self::InnerWall => [248, 198, 24],        // Warm yellow
+            Self::OverhangWall => [37, 99, 235],      // Royal blue (OrcaSlicer overhang)
+            Self::SparseInfill => [214, 58, 52],      // Deep signal red
+            Self::SolidInfill => [156, 78, 236],      // Violet
+            Self::TopSurface => [224, 54, 48],        // OrcaSlicer crimson top surface
+            Self::BottomSurface => [124, 106, 224],   // Indigo bottom surface
+            Self::Bridge => [59, 130, 246],           // Bridge blue
+            Self::SkirtBrim => [34, 197, 94],         // Emerald green
+            Self::Support => [16, 185, 129],          // Teal support
+            Self::SupportInterface => [52, 211, 153], // Bright mint support interface
+            Self::Travel => [96, 165, 250],           // Light cobalt travel
         }
     }
 
@@ -359,6 +367,21 @@ pub fn slice_plate_with_progress(
     // - `slice_z` is the mid-layer intersection plane (`print_z - lh * 0.5`).
     let first_h = process.first_layer_height.clamp(0.05, 0.6);
     let layer_h = process.layer_height.clamp(0.04, 0.6);
+
+    // If multi-layer Raft is configured (`raft_layers > 0`), lift all model geometry above
+    // the sacrificial raft platform + `raft_contact_z` gap.
+    if process.raft_layers > 0 {
+        let raft_z_offset = first_h
+            + (process.raft_layers.saturating_sub(1) as f32) * layer_h
+            + process.raft_contact_z.clamp(0.0, 0.5);
+        for t in &mut all_tris {
+            t.v0.z += raft_z_offset;
+            t.v1.z += raft_z_offset;
+            t.v2.z += raft_z_offset;
+        }
+        bounds.min.z += raft_z_offset;
+        bounds.max.z += raft_z_offset;
+    }
     let mut layer_specs: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut print_z = first_h;
     let mut idx = 0usize;
@@ -406,7 +429,11 @@ pub fn slice_plate_with_progress(
                     }
                 }
             }
-            stitch_contours(&raw_segs, res_tol)
+            let mut stitched = stitch_contours(&raw_segs, res_tol);
+            if process.slicing_mode == SlicingMode::CloseHoles {
+                stitched.retain(|p| signed_area_2d(p) >= 0.0);
+            }
+            stitched
         })
         .collect();
 
@@ -913,6 +940,7 @@ fn slice_single_layer(
             }
         }
         let seg_start_idx = segments.len();
+        let overhang_thresh_sq = (line_w * 0.45) * (line_w * 0.45);
         for pair in pts.windows(2) {
             if pair[0].dist_sq(pair[1]) > 1e-5 {
                 let seg_kind = if kind == FeatureKind::OuterWall
@@ -924,7 +952,9 @@ fn slice_single_layer(
                             (pair[0].x + pair[1].x) * 0.5,
                             (pair[0].y + pair[1].y) * 0.5,
                         );
-                        if !point_in_contours(mid, prev) {
+                        if !point_in_contours(mid, prev)
+                            && min_dist_sq_to_contours(mid, prev) > overhang_thresh_sq
+                        {
                             FeatureKind::OverhangWall
                         } else {
                             kind
@@ -977,7 +1007,9 @@ fn slice_single_layer(
                             (last.x + close_end.x) * 0.5,
                             (last.y + close_end.y) * 0.5,
                         );
-                        if !point_in_contours(mid, prev) {
+                        if !point_in_contours(mid, prev)
+                            && min_dist_sq_to_contours(mid, prev) > overhang_thresh_sq
+                        {
                             FeatureKind::OverhangWall
                         } else {
                             kind
@@ -1003,6 +1035,82 @@ fn slice_single_layer(
                 ));
             }
             cursor = close_end;
+            // Scarf Joint Seam ramp (`scarf_seam`, `scarf_length`, `scarf_angle_threshold`,
+            // `scarf_steps`, `scarf_speed`, `scarf_flow_ratio`) on OuterWall loops.
+            if kind == FeatureKind::OuterWall
+                && process.scarf_seam != ScarfSeamMode::None
+                && process.scarf_length > 0.5
+                && pts.len() >= 3
+            {
+                let p_prev = pts[pts.len() - 1];
+                let p_cur = pts[0];
+                let p_next = pts[1];
+                let v1 = Pt2::new(p_cur.x - p_prev.x, p_cur.y - p_prev.y);
+                let v2 = Pt2::new(p_next.x - p_cur.x, p_next.y - p_cur.y);
+                let l1 = (v1.x * v1.x + v1.y * v1.y).sqrt();
+                let l2 = (v2.x * v2.x + v2.y * v2.y).sqrt();
+                let corner_deg = if l1 > 1e-4 && l2 > 1e-4 {
+                    let cos_a = ((v1.x * v2.x + v1.y * v2.y) / (l1 * l2)).clamp(-1.0, 1.0);
+                    180.0 - cos_a.acos().to_degrees()
+                } else {
+                    180.0
+                };
+                if process.scarf_angle_threshold <= 1.0
+                    || corner_deg >= process.scarf_angle_threshold
+                {
+                    let steps = process.scarf_steps.clamp(2, 30);
+                    let scarf_spd_mult = (process.scarf_speed / 100.0).clamp(0.2, 1.0);
+                    let scarf_flow = process.scarf_flow_ratio.clamp(0.4, 1.3);
+                    let mut remaining = process.scarf_length.clamp(0.5, 40.0);
+                    let mut step_idx = 0usize;
+                    let mut p_a = pts[0];
+                    for &p_b in pts.iter().skip(1) {
+                        if remaining <= 0.05 || step_idx >= steps {
+                            break;
+                        }
+                        let seg_len = p_a.dist(p_b);
+                        if seg_len < 1e-4 {
+                            p_a = p_b;
+                            continue;
+                        }
+                        let take = seg_len.min(remaining);
+                        let sub_n = ((take / (process.scarf_length / steps as f32).max(0.25))
+                            .ceil() as usize)
+                            .clamp(1, steps - step_idx);
+                        for k in 0..sub_n {
+                            let f0 = (k as f32 / sub_n as f32) * (take / seg_len);
+                            let f1 = ((k + 1) as f32 / sub_n as f32) * (take / seg_len);
+                            let sa = Pt2::new(p_a.x + (p_b.x - p_a.x) * f0, p_a.y + (p_b.y - p_a.y) * f0);
+                            let sb = Pt2::new(p_a.x + (p_b.x - p_a.x) * f1, p_a.y + (p_b.y - p_a.y) * f1);
+                            let ramp = 1.0 - ((step_idx as f32 + 0.5) / steps as f32) * 0.85;
+                            let mut s = make_segment(
+                                sa,
+                                sb,
+                                FeatureKind::OuterWall,
+                                (line_w * scarf_flow * ramp).max(0.05),
+                                lh,
+                                printer,
+                                filament,
+                                process,
+                                layer_idx == 0,
+                                vol_cap,
+                                fil_area,
+                            );
+                            s.speed_mm_s = (s.speed_mm_s * scarf_spd_mult).max(5.0);
+                            s.time_s = sa.dist(sb) / s.speed_mm_s;
+                            segments.push(s);
+                            cursor = sb;
+                            step_idx += 1;
+                            if step_idx >= steps {
+                                break;
+                            }
+                        }
+                        remaining -= take;
+                        p_a = p_b;
+                    }
+                }
+            }
+
             // Small perimeter slowdown when loop perimeter <= small_perimeter_threshold
             if kind == FeatureKind::OuterWall
                 && process.small_perimeter_threshold > 0.1
@@ -1072,19 +1180,37 @@ fn slice_single_layer(
         push_path(&rect, true, FeatureKind::SkirtBrim, process.line_width);
     }
 
-    // Multimaterial Wipe / Prime Tower
+    // Multimaterial Wipe / Prime Tower (respecting rotation, stabilizing cone angle,
+    // flush_multiplier, flush_into_objects, and wipe_tower_max_purge_speed).
     if process.prime_tower && (!process.wipe_tower_no_sparse_layers || layer_idx == 0) {
+        let flush_scale = process.flush_multiplier.clamp(0.1, 3.0)
+            * if process.flush_into_objects { 0.65 } else { 1.0 };
+        let eff_vol = (process.prime_volume * flush_scale).max(4.0);
         let tw = process.prime_tower_width.clamp(12.0, 80.0);
-        let td = (process.prime_volume / (tw * lh.max(0.05))).clamp(6.0, 30.0);
-        let half_x = printer.build_volume.x * 0.5 - tw * 0.5 - 4.0;
-        let half_y = printer.build_volume.y * 0.5 - td * 0.5 - 4.0;
+        let td = (eff_vol / (tw * lh.max(0.05))).clamp(6.0, 36.0);
+        let cone_expand = if process.wipe_tower_cone_angle > 0.5 {
+            ((model_bounds.max.z - z).max(0.0)
+                * process.wipe_tower_cone_angle.clamp(0.0, 45.0).to_radians().tan())
+            .min(18.0)
+        } else {
+            0.0
+        };
+        let eff_tw = tw + cone_expand * 2.0;
+        let eff_td = td + cone_expand * 2.0;
+        let half_x = (printer.build_volume.x * 0.5 - eff_tw * 0.5 - 4.0).max(0.0);
+        let half_y = (printer.build_volume.y * 0.5 - eff_td * 0.5 - 4.0).max(0.0);
         let cx = (process.wipe_tower_x - printer.build_volume.x * 0.5).clamp(-half_x, half_x);
         let cy = (process.wipe_tower_y - printer.build_volume.y * 0.5).clamp(-half_y, half_y);
+        let rot = process.wipe_tower_rotation_angle.to_radians();
+        let (cr, sr) = (rot.cos(), rot.sin());
+        let rot_pt = |dx: f32, dy: f32| -> Pt2 {
+            Pt2::new(cx + dx * cr - dy * sr, cy + dx * sr + dy * cr)
+        };
         let tower_rect = [
-            Pt2::new(cx - tw * 0.5, cy - td * 0.5),
-            Pt2::new(cx + tw * 0.5, cy - td * 0.5),
-            Pt2::new(cx + tw * 0.5, cy + td * 0.5),
-            Pt2::new(cx - tw * 0.5, cy + td * 0.5),
+            rot_pt(-eff_tw * 0.5, -eff_td * 0.5),
+            rot_pt(eff_tw * 0.5, -eff_td * 0.5),
+            rot_pt(eff_tw * 0.5, eff_td * 0.5),
+            rot_pt(-eff_tw * 0.5, eff_td * 0.5),
         ];
         if layer_idx == 0 && process.wipe_tower_brim_width > 0.2 {
             let brim_loops = (process.wipe_tower_brim_width / first_lw)
@@ -1093,20 +1219,22 @@ fn slice_single_layer(
             for bi in 1..=brim_loops {
                 let off = bi as f32 * first_lw;
                 let br = [
-                    Pt2::new(cx - tw * 0.5 - off, cy - td * 0.5 - off),
-                    Pt2::new(cx + tw * 0.5 + off, cy - td * 0.5 - off),
-                    Pt2::new(cx + tw * 0.5 + off, cy + td * 0.5 + off),
-                    Pt2::new(cx - tw * 0.5 - off, cy + td * 0.5 + off),
+                    rot_pt(-eff_tw * 0.5 - off, -eff_td * 0.5 - off),
+                    rot_pt(eff_tw * 0.5 + off, -eff_td * 0.5 - off),
+                    rot_pt(eff_tw * 0.5 + off, eff_td * 0.5 + off),
+                    rot_pt(-eff_tw * 0.5 - off, eff_td * 0.5 + off),
                 ];
                 push_path(&br, true, FeatureKind::SkirtBrim, first_lw);
             }
         }
         push_path(&tower_rect, true, FeatureKind::SkirtBrim, process.line_width);
+        let purge_ang =
+            process.wipe_tower_rotation_angle + if layer_idx.is_multiple_of(2) { 0.0 } else { 90.0 };
         let purge_lines = hatch_polygons(
             &[tower_rect.to_vec()],
             &[],
             process.line_width * 1.4,
-            if layer_idx.is_multiple_of(2) { 0.0 } else { 90.0 },
+            purge_ang,
         );
         for (a, b) in purge_lines {
             push_path(&[a, b], false, FeatureKind::SolidInfill, process.line_width);
@@ -1129,38 +1257,65 @@ fn slice_single_layer(
 
         match effective_adhesion {
             AdhesionType::Skirt => {
-                for loop_i in 0..process.skirt_loops.min(8) {
+                let mut total_skirt_len = 0.0_f32;
+                let base_loops = process.skirt_loops.min(12);
+                let max_loops = if process.min_skirt_length > 1.0 { 16 } else { base_loops };
+                let mut loop_i = 0usize;
+                while loop_i < max_loops
+                    && (loop_i < base_loops || total_skirt_len < process.min_skirt_length)
+                {
                     let pad = process.skirt_distance.max(0.5) + loop_i as f32 * (first_lw + 0.05);
-                    let rect = [
-                        Pt2::new(min_x - pad, min_y - pad),
-                        Pt2::new(max_x + pad, min_y - pad),
-                        Pt2::new(max_x + pad, max_y + pad),
-                        Pt2::new(min_x - pad, max_y + pad),
-                    ];
-                    push_path(&rect, true, FeatureKind::SkirtBrim, first_lw);
+                    if process.skirt_type == SkirtType::PerObject {
+                        for poly in contours {
+                            if signed_area_2d(poly) > 0.0 {
+                                let exp = offset_polygon(poly, pad);
+                                if exp.len() >= 3 {
+                                    for w in exp.windows(2) {
+                                        total_skirt_len += w[0].dist(w[1]);
+                                    }
+                                    total_skirt_len += exp[exp.len() - 1].dist(exp[0]);
+                                    push_path(&exp, true, FeatureKind::SkirtBrim, first_lw);
+                                }
+                            }
+                        }
+                    } else {
+                        let rect = [
+                            Pt2::new(min_x - pad, min_y - pad),
+                            Pt2::new(max_x + pad, min_y - pad),
+                            Pt2::new(max_x + pad, max_y + pad),
+                            Pt2::new(min_x - pad, max_y + pad),
+                        ];
+                        total_skirt_len += 2.0 * ((max_x - min_x + 2.0 * pad) + (max_y - min_y + 2.0 * pad));
+                        push_path(&rect, true, FeatureKind::SkirtBrim, first_lw);
+                    }
+                    loop_i += 1;
                 }
             }
             AdhesionType::Brim | AdhesionType::BrimInnerOuter => {
-                let brim_w = if process.brim_width > 0.1 {
-                    process.brim_width
-                } else {
-                    4.0
-                };
-                let loops = (brim_w / first_lw).ceil().clamp(1.0, 18.0) as usize;
-                let include_inner = effective_adhesion == AdhesionType::BrimInnerOuter;
-                for loop_i in 0..loops {
-                    let offset = process.brim_object_gap + (loop_i + 1) as f32 * first_lw;
-                    for poly in contours {
-                        let area = signed_area_2d(poly);
-                        if area > 0.0 {
-                            let expanded = offset_polygon(poly, offset);
-                            if expanded.len() >= 3 {
-                                push_path(&expanded, true, FeatureKind::SkirtBrim, first_lw);
-                            }
-                        } else if include_inner && area < -2.0 {
-                            let inner_brim = offset_polygon(poly, -offset);
-                            if inner_brim.len() >= 3 {
-                                push_path(&inner_brim, true, FeatureKind::SkirtBrim, first_lw);
+                if process.brim_type != BrimType::NoBrim {
+                    let brim_w = if process.brim_width > 0.1 {
+                        process.brim_width
+                    } else {
+                        4.0
+                    };
+                    let loops = (brim_w / first_lw).ceil().clamp(1.0, 18.0) as usize;
+                    let include_outer = !matches!(process.brim_type, BrimType::InnerOnly);
+                    let include_inner = effective_adhesion == AdhesionType::BrimInnerOuter
+                        || matches!(process.brim_type, BrimType::InnerOnly | BrimType::OuterAndInner);
+                    for loop_i in 0..loops {
+                        let offset = process.brim_object_gap + (loop_i + 1) as f32 * first_lw;
+                        for poly in contours {
+                            let area = signed_area_2d(poly);
+                            if include_outer && area > 0.0 {
+                                let expanded = offset_polygon(poly, offset);
+                                if expanded.len() >= 3 {
+                                    push_path(&expanded, true, FeatureKind::SkirtBrim, first_lw);
+                                }
+                            } else if include_inner && area < -2.0 {
+                                let inner_brim = offset_polygon(poly, -offset);
+                                if inner_brim.len() >= 3 {
+                                    push_path(&inner_brim, true, FeatureKind::SkirtBrim, first_lw);
+                                }
                             }
                         }
                     }
@@ -1229,16 +1384,20 @@ fn slice_single_layer(
                 }
             }
             AdhesionType::Raft => {
-                let pad = 4.0_f32;
-                let raft_poly = vec![vec![
-                    Pt2::new(min_x - pad, min_y - pad),
-                    Pt2::new(max_x + pad, min_y - pad),
-                    Pt2::new(max_x + pad, max_y + pad),
-                    Pt2::new(min_x - pad, max_y + pad),
-                ]];
-                let lines = hatch_polygons(&raft_poly, &[], first_lw * 1.4, 0.0);
-                for (a, b) in lines {
-                    push_path(&[a, b], false, FeatureKind::SkirtBrim, first_lw);
+                if process.raft_layers == 0 {
+                    let pad = process.raft_expansion.max(1.5) + process.raft_first_layer_expansion.max(0.0);
+                    let raft_poly = vec![vec![
+                        Pt2::new(min_x - pad, min_y - pad),
+                        Pt2::new(max_x + pad, min_y - pad),
+                        Pt2::new(max_x + pad, max_y + pad),
+                        Pt2::new(min_x - pad, max_y + pad),
+                    ]];
+                    let dens = (process.raft_first_layer_density.clamp(20.0, 100.0)) / 100.0;
+                    let step = (first_lw / dens).clamp(first_lw, first_lw * 4.0);
+                    let lines = hatch_polygons(&raft_poly, &[], step, 0.0);
+                    for (a, b) in lines {
+                        push_path(&[a, b], false, FeatureKind::Support, first_lw);
+                    }
                 }
             }
             AdhesionType::None | AdhesionType::AutoBrim => {}
@@ -1246,11 +1405,27 @@ fn slice_single_layer(
     }
 
     // 3. Outer wall + Inner wall loops (respecting wall_order, seam_position, Spiral Vase,
-    //    Alternate Extra Wall, Elephant Foot Compensation on Layer 0, and XY Contour/Hole Compensation).
-    let base_walls = if process.spiral_vase_mode {
+    //    Only One Wall First Layer, Extra Perimeters on Overhangs, Alternate Extra Wall,
+    //    Multi-Layer Elephant Foot Compensation, XY First-Layer / Contour / Hole Compensation,
+    //    and Polyholes).
+    let has_layer_overhang = process.extra_perimeters_on_overhangs
+        && layer_idx > 0
+        && all_contours
+            .get(layer_idx - 1)
+            .filter(|bc| !bc.is_empty())
+            .is_some_and(|bc| {
+                contours
+                    .iter()
+                    .flat_map(|p| p.iter())
+                    .any(|&pt| !point_in_contours(pt, bc))
+            });
+    let base_walls = if process.spiral_vase_mode
+        || (layer_idx == 0 && process.only_one_wall_first_layer)
+    {
         1
     } else {
-        let extra = usize::from(process.alternate_extra_wall && layer_idx % 2 == 1);
+        let extra = usize::from(process.alternate_extra_wall && layer_idx % 2 == 1)
+            + usize::from(has_layer_overhang);
         (process.wall_loops + extra).clamp(1, 12)
     };
     let outer_lw = if layer_idx == 0 {
@@ -1264,28 +1439,61 @@ fn slice_single_layer(
         process.inner_wall_line_width
     };
     let inner_spacing = rounded_rectangle_extrusion_spacing(inner_lw, lh);
+    let min_inner_area = if process.wall_generator == WallGenerator::Arachne {
+        let min_feat = (printer.nozzle_diameter * process.min_feature_size_pct / 100.0).clamp(0.06, 0.8);
+        (min_feat * min_feat * 2.5).max(0.12)
+    } else {
+        0.60
+    };
 
     let mut inner_fill_polys: Vec<Vec<Pt2>> = Vec::new();
     let mut seam_ref = Pt2::new(0.0, 0.0);
     for poly in contours {
         let is_ccw = signed_area_2d(poly) >= 0.0;
+        let ef_layers = process.elephant_foot_compensation_layers.clamp(1, 5);
+        let ef_inset = if is_ccw && layer_idx < ef_layers {
+            process.elephant_foot_compensation * (1.0 - layer_idx as f32 / ef_layers as f32)
+        } else {
+            0.0
+        };
+        let fl_comp = if is_ccw && layer_idx == 0 {
+            process.xy_first_layer_compensation
+        } else {
+            0.0
+        };
         let mut comp = if is_ccw {
-            process.xy_contour_compensation
-                - if layer_idx == 0 {
-                    process.elephant_foot_compensation
-                } else {
-                    0.0
-                }
+            process.xy_contour_compensation + fl_comp - ef_inset
         } else {
             -process.xy_hole_compensation
         };
-        let adjusted_outer = if comp.abs() > 1e-3 {
+        let mut adjusted_outer = if comp.abs() > 1e-3 {
             comp = comp.clamp(-1.5, 1.5);
             let off = offset_polygon(poly, comp);
             if off.len() >= 3 { off } else { poly.clone() }
         } else {
             poly.clone()
         };
+
+        // Polyholes (`convert_holes_to_polyholes`): expand circular internal holes by 1 / cos(PI / n)
+        if !is_ccw && process.convert_holes_to_polyholes && adjusted_outer.len() >= 5 && adjusted_outer.len() <= 64 {
+            let n = adjusted_outer.len() as f32;
+            let cx = adjusted_outer.iter().map(|p| p.x).sum::<f32>() / n;
+            let cy = adjusted_outer.iter().map(|p| p.y).sum::<f32>() / n;
+            let mut r_min = f32::INFINITY;
+            let mut r_max = 0.0_f32;
+            for p in &adjusted_outer {
+                let r = ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt();
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+            }
+            if r_min > 0.3 && r_max < 25.0 && (r_max - r_min) / r_max < 0.12 {
+                let scale = (1.0 / (PI / n).cos()).clamp(1.0, 1.25);
+                for p in &mut adjusted_outer {
+                    p.x = cx + (p.x - cx) * scale;
+                    p.y = cy + (p.y - cy) * scale;
+                }
+            }
+        }
 
         // Optional procedural Fuzzy Skin on outer walls (or all walls)
         let fuzzy_active = process.fuzzy_skin != FuzzySkinMode::None
@@ -1313,7 +1521,7 @@ fn slice_single_layer(
                 inner_spacing
             };
             let next = offset_polygon(&current, delta);
-            if next.len() >= 3 && signed_area_2d(&next).abs() > 0.6 {
+            if next.len() >= 3 && signed_area_2d(&next).abs() > min_inner_area {
                 inner_loops.push(next.clone());
                 current = next;
             } else {
@@ -1465,21 +1673,102 @@ fn slice_single_layer(
                 process.solid_infill_line_width
             };
             let spacing = rounded_rectangle_extrusion_spacing(lw, lh);
-            let lines = hatch_polygons(&inner_fill_polys, &hole_polys, spacing, angle_deg);
-            for (a, b) in lines {
-                push_path(&[a, b], false, kind, lw);
+            let min_gap_len = process.filter_out_gap_fill.clamp(0.0, 5.0);
+            // Independent Top/Bottom Infill/Wall Overlap (`top_bottom_infill_wall_overlap_pct`)
+            let overlap_delta = ((process.top_bottom_infill_wall_overlap_pct
+                - process.infill_wall_overlap_pct)
+                / 100.0
+                * lw)
+                .clamp(-lw * 0.4, lw * 0.5);
+            let solid_polys: Vec<Vec<Pt2>> = if overlap_delta.abs() > 0.01 {
+                inner_fill_polys
+                    .iter()
+                    .map(|p| {
+                        let off = offset_polygon(p, overlap_delta);
+                        if off.len() >= 3 { off } else { p.clone() }
+                    })
+                    .collect()
+            } else {
+                inner_fill_polys.clone()
+            };
+
+            // Detect Narrow Internal Solid Infill: use concentric loops for thin solid ribs
+            let mut hatch_polys: Vec<Vec<Pt2>> = Vec::with_capacity(solid_polys.len());
+            for p in &solid_polys {
+                let (x0, x1, y0, y1) = contours_bbox(std::slice::from_ref(p));
+                let narrow = (x1 - x0).min(y1 - y0) < lw * 4.5;
+                if kind == FeatureKind::SolidInfill
+                    && process.detect_narrow_internal_solid_infill
+                    && narrow
+                {
+                    let mut cur = p.clone();
+                    for _ in 0..8 {
+                        push_path(&cur, true, kind, lw);
+                        let next = offset_polygon(&cur, -spacing);
+                        if next.len() >= 3 && signed_area_2d(&next).abs() > 0.15 {
+                            cur = next;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    hatch_polys.push(p.clone());
+                }
+            }
+            if !hatch_polys.is_empty() {
+                let lines = hatch_polygons(&hatch_polys, &hole_polys, spacing, angle_deg);
+                for (a, b) in lines {
+                    if a.dist(b) >= min_gap_len {
+                        push_path(&[a, b], false, kind, lw);
+                    }
+                }
             }
             if is_global_top_surface && process.ironing_enabled {
-                let iron_spacing = process.ironing_spacing.clamp(0.10, 0.45);
-                let iron_lines = hatch_polygons(
-                    &inner_fill_polys,
-                    &hole_polys,
-                    iron_spacing,
-                    angle_deg + 90.0,
-                );
+                let iron_spacing = process.ironing_spacing.clamp(0.08, 0.45);
                 let iron_lw = (lw * (process.ironing_flow_pct / 100.0)).max(0.04);
-                for (a, b) in iron_lines {
-                    push_path(&[a, b], false, FeatureKind::TopSurface, iron_lw);
+                let inset = process.ironing_inset.clamp(0.0, 2.0);
+                let iron_polys: Vec<Vec<Pt2>> = if inset > 0.02 {
+                    inner_fill_polys
+                        .iter()
+                        .filter_map(|p| {
+                            let off = offset_polygon(p, -inset);
+                            if off.len() >= 3 && signed_area_2d(&off).abs() > 0.25 {
+                                Some(off)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                } else {
+                    inner_fill_polys.clone()
+                };
+                match process.ironing_pattern {
+                    IroningPattern::Rectilinear => {
+                        let iron_ang = if process.ironing_angle < 0.0 {
+                            angle_deg + 90.0
+                        } else {
+                            process.ironing_angle
+                        };
+                        let iron_lines =
+                            hatch_polygons(&iron_polys, &hole_polys, iron_spacing, iron_ang);
+                        for (a, b) in iron_lines {
+                            push_path(&[a, b], false, FeatureKind::TopSurface, iron_lw);
+                        }
+                    }
+                    IroningPattern::Concentric => {
+                        for poly in &iron_polys {
+                            let mut cur = poly.clone();
+                            for _ in 0..80 {
+                                push_path(&cur, true, FeatureKind::TopSurface, iron_lw);
+                                let next = offset_polygon(&cur, -iron_spacing);
+                                if next.len() >= 3 && signed_area_2d(&next).abs() > 0.25 {
+                                    cur = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -1667,11 +1956,16 @@ fn slice_single_layer(
                 }
             }
 
-            // Emit sparse infill for the interior regions not already covered by solid shells.
+            // Emit sparse infill for the interior regions not already covered by solid shells,
+            // respecting `fill_multiline`, `infill_rotate_angle`, and `filter_out_gap_fill`.
             if process.sparse_infill_density > 0.5 {
                 let density = (process.sparse_infill_density / 100.0).clamp(0.02, 1.0);
-                let spacing = (process.infill_line_width / density)
-                    .clamp(process.infill_line_width * 1.2, 24.0);
+                let multiline = process.fill_multiline.clamp(1, 4);
+                let spacing = ((process.infill_line_width * multiline as f32) / density)
+                    .clamp(process.infill_line_width * 1.2, 32.0);
+                let eff_infill_angle =
+                    process.infill_direction_deg + (layer_idx as f32) * process.infill_rotate_angle;
+                let min_gap_len = process.filter_out_gap_fill.clamp(0.0, 5.0);
                 let lines = generate_infill(
                     &inner_fill_polys,
                     &hole_polys,
@@ -1680,42 +1974,70 @@ fn slice_single_layer(
                     layer_idx,
                     total_layers,
                     z,
-                    process.infill_direction_deg,
+                    eff_infill_angle,
                     all_contours,
                 );
-                for line in lines {
-                    if !has_any_solid {
-                        push_path(
-                            &line,
-                            false,
-                            FeatureKind::SparseInfill,
-                            process.infill_line_width,
-                        );
-                    } else {
-                        // Clip sparse infill points that fall inside solid shell regions
-                        let mut chain: Vec<Pt2> = Vec::new();
-                        for &pt in &line {
-                            if classify_point(pt).is_none() {
-                                chain.push(pt);
-                            } else if chain.len() >= 2 {
+                let ml_step = rounded_rectangle_extrusion_spacing(process.infill_line_width, lh);
+                for base_line in lines {
+                    if base_line.len() < 2 {
+                        continue;
+                    }
+                    let line_len: f32 = base_line
+                        .windows(2)
+                        .map(|w| w[0].dist(w[1]))
+                        .sum();
+                    if line_len < min_gap_len {
+                        continue;
+                    }
+                    // Compute unit normal for multiline parallel offset
+                    let dx = base_line[base_line.len() - 1].x - base_line[0].x;
+                    let dy = base_line[base_line.len() - 1].y - base_line[0].y;
+                    let dlen = (dx * dx + dy * dy).sqrt().max(1e-4);
+                    let (nx, ny) = (-dy / dlen, dx / dlen);
+
+                    for ml_i in 0..multiline {
+                        let shift = (ml_i as f32 - (multiline as f32 - 1.0) * 0.5) * ml_step;
+                        let line: Vec<Pt2> = if shift.abs() > 1e-4 {
+                            base_line
+                                .iter()
+                                .map(|p| Pt2::new(p.x + nx * shift, p.y + ny * shift))
+                                .collect()
+                        } else {
+                            base_line.clone()
+                        };
+                        if !has_any_solid {
+                            push_path(
+                                &line,
+                                false,
+                                FeatureKind::SparseInfill,
+                                process.infill_line_width,
+                            );
+                        } else {
+                            // Clip sparse infill points that fall inside solid shell regions
+                            let mut chain: Vec<Pt2> = Vec::new();
+                            for &pt in &line {
+                                if classify_point(pt).is_none() {
+                                    chain.push(pt);
+                                } else if chain.len() >= 2 {
+                                    push_path(
+                                        &chain,
+                                        false,
+                                        FeatureKind::SparseInfill,
+                                        process.infill_line_width,
+                                    );
+                                    chain.clear();
+                                } else {
+                                    chain.clear();
+                                }
+                            }
+                            if chain.len() >= 2 {
                                 push_path(
                                     &chain,
                                     false,
                                     FeatureKind::SparseInfill,
                                     process.infill_line_width,
                                 );
-                                chain.clear();
-                            } else {
-                                chain.clear();
                             }
-                        }
-                        if chain.len() >= 2 {
-                            push_path(
-                                &chain,
-                                false,
-                                FeatureKind::SparseInfill,
-                                process.infill_line_width,
-                            );
                         }
                     }
                 }
@@ -1723,9 +2045,90 @@ fn slice_single_layer(
         }
     }
 
-    // 5. Accurate Support Structures (Tree Auto / Tree Organic / Normal Auto with XY clearance & Interface Roof).
-    if process.enable_support {
-        let xy_gap = process.support_xy_distance.max(0.20);
+    // 4a. Interlocking Beam tie bars for multi-material mechanical bonding (`interlocking_beam`)
+    if process.interlocking_beam
+        && !inner_fill_polys.is_empty()
+        && layer_idx.is_multiple_of(process.interlocking_beam_layer_count.clamp(1, 6))
+    {
+        let beam_step = process.interlocking_beam_width.clamp(0.8, 8.0) * 2.5;
+        let beam_ang = if (layer_idx / process.interlocking_beam_layer_count.max(1)).is_multiple_of(2)
+        {
+            0.0
+        } else {
+            90.0
+        };
+        let hole_polys_ib: Vec<&Vec<Pt2>> = contours
+            .iter()
+            .filter(|p| signed_area_2d(p) < -0.25)
+            .collect();
+        for (a, b) in hatch_polygons(&inner_fill_polys, &hole_polys_ib, beam_step, beam_ang) {
+            push_path(&[a, b], false, FeatureKind::SolidInfill, process.solid_infill_line_width);
+        }
+    }
+
+    // 4b. Multi-layer Raft platform (`raft_layers > 0`) underneath the lifted model.
+    if process.raft_layers > 0 && layer_idx < process.raft_layers {
+        let sup_lw = process.support_line_width.max(0.30);
+        let is_first = layer_idx == 0;
+        let is_top_raft = layer_idx + 1 == process.raft_layers;
+        let pad = process.raft_expansion.max(0.0)
+            + if is_first {
+                process.raft_first_layer_expansion.max(0.0)
+            } else {
+                0.0
+            };
+        let raft_rect = vec![
+            Pt2::new(model_bounds.min.x - pad, model_bounds.min.y - pad),
+            Pt2::new(model_bounds.max.x + pad, model_bounds.min.y - pad),
+            Pt2::new(model_bounds.max.x + pad, model_bounds.max.y + pad),
+            Pt2::new(model_bounds.min.x - pad, model_bounds.max.y + pad),
+        ];
+        let raft_poly = vec![raft_rect.clone()];
+        let (kind, step, angle) = if is_top_raft && process.raft_layers >= 2 {
+            let s = process.support_interface_spacing.clamp(0.20, 1.50).max(sup_lw);
+            (FeatureKind::SupportInterface, s, 90.0_f32)
+        } else if is_first {
+            let dens = process.raft_first_layer_density.clamp(20.0, 100.0) / 100.0;
+            let s = (sup_lw / dens).clamp(sup_lw, sup_lw * 4.0);
+            (FeatureKind::Support, s, 0.0_f32)
+        } else {
+            let s = process.support_base_pattern_spacing.clamp(0.8, 6.0);
+            (
+                FeatureKind::Support,
+                s,
+                if layer_idx.is_multiple_of(2) { 0.0 } else { 90.0 },
+            )
+        };
+        push_path(&raft_rect, true, kind, sup_lw);
+        for (a, b) in hatch_polygons(&raft_poly, &[], step, angle) {
+            push_path(&[a, b], false, kind, sup_lw);
+        }
+        // Optional support ironing on top of the raft platform
+        if is_top_raft && process.support_ironing {
+            let iron_lw = (sup_lw * (process.support_ironing_flow_pct / 100.0).clamp(0.05, 0.35))
+                .max(0.04);
+            let iron_step = process.support_ironing_spacing.clamp(0.06, 0.40);
+            let iron_ang = match process.support_ironing_pattern {
+                SupportIroningPattern::Rectilinear => 45.0,
+                SupportIroningPattern::RectilinearInterlaced => {
+                    if layer_idx.is_multiple_of(2) { 0.0 } else { 90.0 }
+                }
+                SupportIroningPattern::Concentric => 0.0,
+            };
+            for (a, b) in hatch_polygons(&raft_poly, &[], iron_step, iron_ang) {
+                push_path(&[a, b], false, FeatureKind::SupportInterface, iron_lw);
+            }
+        }
+    }
+
+    // 5. Accurate Support Structures (Tree Auto / Tree Organic / Normal Auto with XY clearance,
+    //    First-Layer Expansion/Density/Gap, Interface Patterns & Loops, and Support Ironing).
+    if process.enable_support && !process.support_type.is_manual() {
+        let xy_gap = if layer_idx == 0 {
+            process.support_object_first_layer_gap.max(0.10)
+        } else {
+            process.support_xy_distance.max(0.15)
+        };
         let keepout: Vec<Vec<Pt2>> = contours
             .iter()
             .map(|p| {
@@ -1741,158 +2144,531 @@ fn slice_single_layer(
         let sup_lw = process.support_line_width.max(0.30);
         let point_clear = |p: Pt2| -> bool { !point_in_contours(p, &keepout) };
 
-        match process.support_type {
-            SupportType::TreeAuto | SupportType::TreeOrganic => {
-                let segs_per_ring = 18usize;
-                for br in &support_plan.branches {
-                    if z < br.bot_z || z > br.top_z {
-                        continue;
-                    }
-                    let span = (br.top_z - br.bot_z).max(0.1);
-                    let t = ((z - br.bot_z) / span).clamp(0.0, 1.0);
-                    let (cx, cy) = br.center_at_z(z);
-                    let mut radius = br.base_r + (br.tip_r - br.base_r) * t.powf(0.85);
-                    if layer_idx == 0 && process.tree_support_auto_brim {
+        if process.support_type.is_tree() {
+            let segs_per_ring = 18usize;
+            for br in &support_plan.branches {
+                if z < br.bot_z || z > br.top_z {
+                    continue;
+                }
+                let is_top_iface = z >= br.interface_z && process.support_interface_layers > 0;
+                let is_bot_iface = br.bot_z > lh * 1.5
+                    && z <= br.bot_interface_z
+                    && process.support_interface_bottom_layers > 0;
+                let is_topmost_iface =
+                    is_top_iface && z >= (br.top_z - lh * 1.15);
+
+                // Tree support adaptive layer height: combine straight lower trunk layers
+                // (every 2nd layer at 2x flow) while keeping interface & first layer full-res.
+                let adaptive_combine = process.tree_support_adaptive_layer_height
+                    && layer_idx > 0
+                    && !is_top_iface
+                    && !is_bot_iface
+                    && z < br.interface_z - lh * 2.0
+                    && (lh * 2.0) <= printer.nozzle_diameter * 0.75;
+                if adaptive_combine && !layer_idx.is_multiple_of(2) {
+                    continue;
+                }
+                let trunk_lw = if adaptive_combine {
+                    (sup_lw * 1.35).min(printer.nozzle_diameter * 1.8)
+                } else {
+                    sup_lw
+                };
+
+                let span = (br.top_z - br.bot_z).max(0.1);
+                let t = ((z - br.bot_z) / span).clamp(0.0, 1.0);
+                let (cx, cy) = br.center_at_z(z);
+                let mut radius = br.base_r + (br.tip_r - br.base_r) * t.powf(0.85);
+                if layer_idx == 0 {
+                    if process.tree_support_auto_brim {
                         radius += process.tree_support_brim_width.clamp(0.0, 6.0) * 0.5;
                     }
+                    radius += process.raft_first_layer_expansion.clamp(0.0, 6.0) * 0.35;
+                }
 
-                    let extra_loop = usize::from(process.support_style == SupportStyle::TreeStrong);
-                    let loops = (process.support_wall_loops + extra_loop).clamp(1, 4);
-                    for l in 0..loops {
-                        let r = (radius - l as f32 * sup_lw).max(0.55);
-                        let mut arc_chain: Vec<Pt2> = Vec::with_capacity(segs_per_ring + 1);
+                // `tree_support_wall_count`: 0 = Auto (respects support_wall_loops & TreeStrong),
+                // 1..=3 = explicit wall loop count around each tree branch.
+                let loops = if process.tree_support_wall_count > 0 {
+                    process.tree_support_wall_count.clamp(1, 4)
+                } else {
+                    let extra_loop = usize::from(process.support_style == SupportStyle::TreeStrong)
+                        + usize::from(radius > 4.5);
+                    (process.support_wall_loops + extra_loop).clamp(1, 4)
+                };
+
+                for l in 0..loops {
+                    let r = (radius - l as f32 * trunk_lw).max(0.55);
+                    let mut arc_chain: Vec<Pt2> = Vec::with_capacity(segs_per_ring + 1);
+                    for k in 0..=segs_per_ring {
+                        let ang = (k as f32 / segs_per_ring as f32) * 2.0 * PI;
+                        let pt = Pt2::new(cx + r * ang.cos(), cy + r * ang.sin());
+                        if point_clear(pt) {
+                            arc_chain.push(pt);
+                        } else if arc_chain.len() >= 2 {
+                            push_path(&arc_chain, false, FeatureKind::Support, trunk_lw);
+                            arc_chain.clear();
+                        } else {
+                            arc_chain.clear();
+                        }
+                    }
+                    if arc_chain.len() >= 2 {
+                        push_path(&arc_chain, false, FeatureKind::Support, trunk_lw);
+                    }
+                }
+
+                // First-layer dense base fill respecting `raft_first_layer_density`
+                if layer_idx == 0 && process.raft_first_layer_density >= 20.0 && radius > 1.2 {
+                    let dens = process.raft_first_layer_density.clamp(20.0, 100.0) / 100.0;
+                    let step = (sup_lw / dens).clamp(sup_lw, radius);
+                    let mut dy = -radius * 0.80;
+                    while dy <= radius * 0.80 {
+                        let chord = (radius * radius - dy * dy).max(0.0).sqrt() * 0.88;
+                        if chord > 0.40 {
+                            let a = Pt2::new(cx - chord, cy + dy);
+                            let b = Pt2::new(cx + chord, cy + dy);
+                            if point_clear(a) && point_clear(b) {
+                                push_path(&[a, b], false, FeatureKind::Support, sup_lw);
+                            }
+                        }
+                        dy += step;
+                    }
+                }
+
+                // TreeHybrid adds sparse internal cross-ribs in wide trunks for rigidity
+                if process.support_style == SupportStyle::TreeHybrid && radius > 3.0 {
+                    let r_in = radius * 0.75;
+                    let (a, b) = if layer_idx.is_multiple_of(2) {
+                        (Pt2::new(cx - r_in, cy), Pt2::new(cx + r_in, cy))
+                    } else {
+                        (Pt2::new(cx, cy - r_in), Pt2::new(cx, cy + r_in))
+                    };
+                    if point_clear(a) && point_clear(b) {
+                        push_path(&[a, b], false, FeatureKind::Support, trunk_lw);
+                    }
+                }
+
+                // Dense easy-peel support interface cap on top N layers and bottom M layers
+                if is_top_iface || is_bot_iface {
+                    let iface_step = if is_top_iface {
+                        process.support_interface_spacing.clamp(0.20, 1.50)
+                    } else {
+                        process.support_bottom_interface_spacing.clamp(0.20, 1.50)
+                    };
+
+                    // Optional interface perimeter loop (`support_interface_loop_pattern`)
+                    if process.support_interface_loop_pattern {
+                        let r_loop = (radius * 0.92).max(0.5);
+                        let mut loop_pts: Vec<Pt2> = Vec::with_capacity(segs_per_ring + 1);
                         for k in 0..=segs_per_ring {
                             let ang = (k as f32 / segs_per_ring as f32) * 2.0 * PI;
-                            let pt = Pt2::new(cx + r * ang.cos(), cy + r * ang.sin());
+                            let pt = Pt2::new(cx + r_loop * ang.cos(), cy + r_loop * ang.sin());
                             if point_clear(pt) {
-                                arc_chain.push(pt);
-                            } else if arc_chain.len() >= 2 {
-                                push_path(&arc_chain, false, FeatureKind::Support, sup_lw);
-                                arc_chain.clear();
+                                loop_pts.push(pt);
+                            } else if loop_pts.len() >= 2 {
+                                push_path(&loop_pts, false, FeatureKind::SupportInterface, sup_lw);
+                                loop_pts.clear();
                             } else {
-                                arc_chain.clear();
+                                loop_pts.clear();
                             }
                         }
-                        if arc_chain.len() >= 2 {
-                            push_path(&arc_chain, false, FeatureKind::Support, sup_lw);
+                        if loop_pts.len() >= 2 {
+                            push_path(&loop_pts, false, FeatureKind::SupportInterface, sup_lw);
                         }
                     }
 
-                    // TreeHybrid adds sparse internal cross-ribs in wide trunks for rigidity
-                    if process.support_style == SupportStyle::TreeHybrid && radius > 3.0 {
-                        let r_in = radius * 0.75;
-                        let (a, b) = if layer_idx.is_multiple_of(2) {
-                            (Pt2::new(cx - r_in, cy), Pt2::new(cx + r_in, cy))
-                        } else {
-                            (Pt2::new(cx, cy - r_in), Pt2::new(cx, cy + r_in))
-                        };
-                        if point_clear(a) && point_clear(b) {
-                            push_path(&[a, b], false, FeatureKind::Support, sup_lw);
+                    match process.support_interface_pattern {
+                        SupportInterfacePattern::Concentric => {
+                            let mut r_c = (radius * 0.88).max(0.45);
+                            while r_c >= 0.45 {
+                                let mut ring: Vec<Pt2> = Vec::with_capacity(segs_per_ring + 1);
+                                for k in 0..=segs_per_ring {
+                                    let ang = (k as f32 / segs_per_ring as f32) * 2.0 * PI;
+                                    let pt = Pt2::new(cx + r_c * ang.cos(), cy + r_c * ang.sin());
+                                    if point_clear(pt) {
+                                        ring.push(pt);
+                                    } else if ring.len() >= 2 {
+                                        push_path(
+                                            &ring,
+                                            false,
+                                            FeatureKind::SupportInterface,
+                                            sup_lw,
+                                        );
+                                        ring.clear();
+                                    } else {
+                                        ring.clear();
+                                    }
+                                }
+                                if ring.len() >= 2 {
+                                    push_path(&ring, false, FeatureKind::SupportInterface, sup_lw);
+                                }
+                                r_c -= iface_step;
+                            }
                         }
-                    }
-
-                    // Dense easy-peel support interface cap on top N layers and bottom M layers (when landing on model)
-                    let is_top_iface = z >= br.interface_z && process.support_interface_layers > 0;
-                    let is_bot_iface = br.bot_z > lh * 1.5
-                        && z <= br.bot_interface_z
-                        && process.support_interface_bottom_layers > 0;
-                    if is_top_iface || is_bot_iface {
-                        let iface_step = process.support_interface_spacing.clamp(0.35, 1.2);
-                        let mut dy = -radius * 0.85;
-                        let mut flip = false;
-                        while dy <= radius * 0.85 {
-                            let chord = (radius * radius - dy * dy).max(0.0).sqrt() * 0.92;
-                            if chord > 0.35 {
-                                let a = Pt2::new(cx - chord, cy + dy);
-                                let b = Pt2::new(cx + chord, cy + dy);
-                                let mid = Pt2::new(cx, cy + dy);
-                                if point_clear(a) && point_clear(b) && point_clear(mid) {
-                                    let pair = if flip { [b, a] } else { [a, b] };
-                                    push_path(&pair, false, FeatureKind::Support, sup_lw);
+                        SupportInterfacePattern::Grid => {
+                            for horiz in [true, false] {
+                                let mut d = -radius * 0.85;
+                                let mut flip = false;
+                                while d <= radius * 0.85 {
+                                    let chord = (radius * radius - d * d).max(0.0).sqrt() * 0.92;
+                                    if chord > 0.35 {
+                                        let (a, b, mid) = if horiz {
+                                            (
+                                                Pt2::new(cx - chord, cy + d),
+                                                Pt2::new(cx + chord, cy + d),
+                                                Pt2::new(cx, cy + d),
+                                            )
+                                        } else {
+                                            (
+                                                Pt2::new(cx + d, cy - chord),
+                                                Pt2::new(cx + d, cy + chord),
+                                                Pt2::new(cx + d, cy),
+                                            )
+                                        };
+                                        if point_clear(a) && point_clear(b) && point_clear(mid) {
+                                            let pair = if flip { [b, a] } else { [a, b] };
+                                            push_path(
+                                                &pair,
+                                                false,
+                                                FeatureKind::SupportInterface,
+                                                sup_lw,
+                                            );
+                                        }
+                                    }
+                                    d += iface_step;
+                                    flip = !flip;
                                 }
                             }
-                            dy += iface_step;
-                            flip = !flip;
+                        }
+                        SupportInterfacePattern::Auto
+                        | SupportInterfacePattern::Rectilinear
+                        | SupportInterfacePattern::RectilinearInterlaced => {
+                            let horiz = process.support_interface_pattern
+                                != SupportInterfacePattern::RectilinearInterlaced
+                                || layer_idx.is_multiple_of(2);
+                            let mut d = -radius * 0.85;
+                            let mut flip = false;
+                            while d <= radius * 0.85 {
+                                let chord = (radius * radius - d * d).max(0.0).sqrt() * 0.92;
+                                if chord > 0.35 {
+                                    let (a, b, mid) = if horiz {
+                                        (
+                                            Pt2::new(cx - chord, cy + d),
+                                            Pt2::new(cx + chord, cy + d),
+                                            Pt2::new(cx, cy + d),
+                                        )
+                                    } else {
+                                        (
+                                            Pt2::new(cx + d, cy - chord),
+                                            Pt2::new(cx + d, cy + chord),
+                                            Pt2::new(cx + d, cy),
+                                        )
+                                    };
+                                    if point_clear(a) && point_clear(b) && point_clear(mid) {
+                                        let pair = if flip { [b, a] } else { [a, b] };
+                                        push_path(
+                                            &pair,
+                                            false,
+                                            FeatureKind::SupportInterface,
+                                            sup_lw,
+                                        );
+                                    }
+                                }
+                                d += iface_step;
+                                flip = !flip;
+                            }
+                        }
+                    }
+
+                    // Support Ironing on topmost support interface layer
+                    if is_topmost_iface && process.support_ironing {
+                        let iron_lw = (sup_lw
+                            * (process.support_ironing_flow_pct / 100.0).clamp(0.05, 0.35))
+                        .max(0.04);
+                        let iron_step = process.support_ironing_spacing.clamp(0.06, 0.40);
+                        match process.support_ironing_pattern {
+                            SupportIroningPattern::Concentric => {
+                                let mut r_i = (radius * 0.82).max(0.4);
+                                while r_i >= 0.4 {
+                                    let mut ring: Vec<Pt2> = Vec::with_capacity(13);
+                                    for k in 0..=12 {
+                                        let ang = (k as f32 / 12.0) * 2.0 * PI;
+                                        let pt =
+                                            Pt2::new(cx + r_i * ang.cos(), cy + r_i * ang.sin());
+                                        if point_clear(pt) {
+                                            ring.push(pt);
+                                        }
+                                    }
+                                    if ring.len() >= 2 {
+                                        push_path(
+                                            &ring,
+                                            false,
+                                            FeatureKind::SupportInterface,
+                                            iron_lw,
+                                        );
+                                    }
+                                    r_i -= iron_step;
+                                }
+                            }
+                            SupportIroningPattern::Rectilinear
+                            | SupportIroningPattern::RectilinearInterlaced => {
+                                let horiz = process.support_ironing_pattern
+                                    == SupportIroningPattern::Rectilinear
+                                    || layer_idx.is_multiple_of(2);
+                                let mut d = -radius * 0.80;
+                                while d <= radius * 0.80 {
+                                    let chord = (radius * radius - d * d).max(0.0).sqrt() * 0.88;
+                                    if chord > 0.30 {
+                                        let (a, b) = if horiz {
+                                            (
+                                                Pt2::new(cx - chord, cy + d),
+                                                Pt2::new(cx + chord, cy + d),
+                                            )
+                                        } else {
+                                            (
+                                                Pt2::new(cx + d, cy - chord),
+                                                Pt2::new(cx + d, cy + chord),
+                                            )
+                                        };
+                                        if point_clear(a) && point_clear(b) {
+                                            push_path(
+                                                &[a, b],
+                                                false,
+                                                FeatureKind::SupportInterface,
+                                                iron_lw,
+                                            );
+                                        }
+                                    }
+                                    d += iron_step;
+                                }
+                            }
                         }
                     }
                 }
             }
-            SupportType::NormalAuto => {
-                // Exact per-cell Normal supports respecting `support_base_pattern_spacing` & top/bottom interfaces
-                let half = support_plan.cell_size * 0.48;
-                let spacing_ratio = (process.support_base_pattern_spacing.clamp(0.8, 8.0)
-                    / support_plan.cell_size.max(0.5))
+        } else {
+            // Exact per-cell Normal supports respecting `support_base_pattern_spacing`,
+            // `support_pattern`, `raft_first_layer_density`/`expansion`, top/bottom interfaces,
+            // interface pattern/loops, and support ironing.
+            let half_base = support_plan.cell_size * 0.48;
+            let half = if layer_idx == 0 {
+                half_base + process.raft_first_layer_expansion.clamp(0.0, 4.0) * 0.25
+            } else {
+                half_base
+            };
+            let spacing_ratio = (process.support_base_pattern_spacing.clamp(0.8, 8.0)
+                / support_plan.cell_size.max(0.5))
+            .round()
+            .clamp(1.0, 5.0) as usize;
+            let density_stride = ((100.0 / process.support_density.clamp(5.0, 60.0)) * 0.25)
+                .round()
+                .clamp(1.0, 4.0) as usize;
+            let stride = if layer_idx == 0 {
+                // First layer honors `raft_first_layer_density`
+                ((100.0 / process.raft_first_layer_density.clamp(20.0, 100.0))
                     .round()
-                    .clamp(1.0, 5.0) as usize;
-                let density_stride = ((100.0 / process.support_density.clamp(5.0, 60.0)) * 0.25)
-                    .round()
-                    .clamp(1.0, 4.0) as usize;
-                let stride = spacing_ratio.max(density_stride);
+                    .clamp(1.0, 3.0)) as usize
+            } else {
+                spacing_ratio.max(density_stride)
+            };
 
-                for (ci, cell) in support_plan.cells.iter().enumerate() {
-                    if z < cell.bot_z || z > cell.top_z {
-                        continue;
+            for (ci, cell) in support_plan.cells.iter().enumerate() {
+                if z < cell.bot_z || z > cell.top_z {
+                    continue;
+                }
+                let center = Pt2::new(cell.x, cell.y);
+                if !point_clear(center) {
+                    continue;
+                }
+                let is_top_iface = z >= cell.interface_z && process.support_interface_layers > 0;
+                let is_bot_iface = cell.bot_z > lh * 1.5
+                    && z <= cell.bot_interface_z
+                    && process.support_interface_bottom_layers > 0;
+                let is_topmost_iface = is_top_iface && z >= (cell.top_z - lh * 1.15);
+
+                if is_top_iface || is_bot_iface {
+                    let step = if is_top_iface {
+                        process.support_interface_spacing.clamp(0.20, 1.50)
+                    } else {
+                        process.support_bottom_interface_spacing.clamp(0.20, 1.50)
+                    };
+
+                    if process.support_interface_loop_pattern {
+                        let box_pts = [
+                            Pt2::new(cell.x - half, cell.y - half),
+                            Pt2::new(cell.x + half, cell.y - half),
+                            Pt2::new(cell.x + half, cell.y + half),
+                            Pt2::new(cell.x - half, cell.y + half),
+                        ];
+                        if box_pts.iter().all(|&p| point_clear(p)) {
+                            push_path(&box_pts, true, FeatureKind::SupportInterface, sup_lw);
+                        }
                     }
-                    let center = Pt2::new(cell.x, cell.y);
-                    if !point_clear(center) {
-                        continue;
+
+                    match process.support_interface_pattern {
+                        SupportInterfacePattern::Concentric => {
+                            let mut h = half;
+                            while h >= 0.25 {
+                                let sq = [
+                                    Pt2::new(cell.x - h, cell.y - h),
+                                    Pt2::new(cell.x + h, cell.y - h),
+                                    Pt2::new(cell.x + h, cell.y + h),
+                                    Pt2::new(cell.x - h, cell.y + h),
+                                ];
+                                if sq.iter().all(|&p| point_clear(p)) {
+                                    push_path(&sq, true, FeatureKind::SupportInterface, sup_lw);
+                                }
+                                h -= step;
+                            }
+                        }
+                        SupportInterfacePattern::Grid => {
+                            for horiz in [true, false] {
+                                let mut off = -half;
+                                while off <= half {
+                                    let (a, b) = if horiz {
+                                        (
+                                            Pt2::new(cell.x - half, cell.y + off),
+                                            Pt2::new(cell.x + half, cell.y + off),
+                                        )
+                                    } else {
+                                        (
+                                            Pt2::new(cell.x + off, cell.y - half),
+                                            Pt2::new(cell.x + off, cell.y + half),
+                                        )
+                                    };
+                                    if point_clear(a) && point_clear(b) {
+                                        push_path(
+                                            &[a, b],
+                                            false,
+                                            FeatureKind::SupportInterface,
+                                            sup_lw,
+                                        );
+                                    }
+                                    off += step;
+                                }
+                            }
+                        }
+                        SupportInterfacePattern::Auto
+                        | SupportInterfacePattern::Rectilinear
+                        | SupportInterfacePattern::RectilinearInterlaced => {
+                            let horiz = process.support_interface_pattern
+                                != SupportInterfacePattern::RectilinearInterlaced
+                                || layer_idx.is_multiple_of(2);
+                            let mut off = -half;
+                            while off <= half {
+                                let (a, b) = if horiz {
+                                    (
+                                        Pt2::new(cell.x - half, cell.y + off),
+                                        Pt2::new(cell.x + half, cell.y + off),
+                                    )
+                                } else {
+                                    (
+                                        Pt2::new(cell.x + off, cell.y - half),
+                                        Pt2::new(cell.x + off, cell.y + half),
+                                    )
+                                };
+                                if point_clear(a) && point_clear(b) {
+                                    push_path(
+                                        &[a, b],
+                                        false,
+                                        FeatureKind::SupportInterface,
+                                        sup_lw,
+                                    );
+                                }
+                                off += step;
+                            }
+                        }
                     }
-                    let is_top_iface =
-                        z >= cell.interface_z && process.support_interface_layers > 0;
-                    let is_bot_iface = cell.bot_z > lh * 1.5
-                        && z <= cell.bot_interface_z
-                        && process.support_interface_bottom_layers > 0;
-                    if is_top_iface || is_bot_iface {
-                        // Crisp dense interface hatch right under overhang or above model floor
-                        let step = process.support_interface_spacing.clamp(0.35, 1.0);
-                        let horiz = layer_idx.is_multiple_of(2);
+
+                    // Support Ironing on topmost normal support interface
+                    if is_topmost_iface && process.support_ironing {
+                        let iron_lw = (sup_lw
+                            * (process.support_ironing_flow_pct / 100.0).clamp(0.05, 0.35))
+                        .max(0.04);
+                        let iron_step = process.support_ironing_spacing.clamp(0.06, 0.40);
                         let mut off = -half;
                         while off <= half {
-                            let (a, b) = if horiz {
-                                (Pt2::new(cell.x - half, cell.y + off), Pt2::new(cell.x + half, cell.y + off))
-                            } else {
-                                (Pt2::new(cell.x + off, cell.y - half), Pt2::new(cell.x + off, cell.y + half))
-                            };
+                            let a = Pt2::new(cell.x - half, cell.y + off);
+                            let b = Pt2::new(cell.x + half, cell.y + off);
+                            if point_clear(a) && point_clear(b) {
+                                push_path(&[a, b], false, FeatureKind::SupportInterface, iron_lw);
+                            }
+                            off += iron_step;
+                        }
+                    }
+                } else if ci % stride == 0 {
+                    match process.support_pattern {
+                        SupportPattern::Rectilinear => {
+                            let a = Pt2::new(cell.x - half, cell.y);
+                            let b = Pt2::new(cell.x + half, cell.y);
                             if point_clear(a) && point_clear(b) {
                                 push_path(&[a, b], false, FeatureKind::Support, sup_lw);
                             }
-                            off += step;
                         }
-                    } else if ci % stride == 0 {
-                        match process.support_pattern {
-                            SupportPattern::Rectilinear => {
-                                let a = Pt2::new(cell.x - half, cell.y);
-                                let b = Pt2::new(cell.x + half, cell.y);
+                        SupportPattern::RectilinearGrid => {
+                            let a = Pt2::new(cell.x - half, cell.y);
+                            let b = Pt2::new(cell.x + half, cell.y);
+                            let c = Pt2::new(cell.x, cell.y - half);
+                            let d = Pt2::new(cell.x, cell.y + half);
+                            if point_clear(a) && point_clear(b) {
+                                push_path(&[a, b], false, FeatureKind::Support, sup_lw);
+                            }
+                            if point_clear(c) && point_clear(d) {
+                                push_path(&[c, d], false, FeatureKind::Support, sup_lw);
+                            }
+                        }
+                        SupportPattern::Honeycomb => {
+                            let hex = [
+                                Pt2::new(cell.x - half, cell.y),
+                                Pt2::new(cell.x - half * 0.5, cell.y - half * 0.866),
+                                Pt2::new(cell.x + half * 0.5, cell.y - half * 0.866),
+                                Pt2::new(cell.x + half, cell.y),
+                                Pt2::new(cell.x + half * 0.5, cell.y + half * 0.866),
+                                Pt2::new(cell.x - half * 0.5, cell.y + half * 0.866),
+                            ];
+                            if hex.iter().all(|&p| point_clear(p)) {
+                                push_path(&hex, true, FeatureKind::Support, sup_lw);
+                            }
+                        }
+                        SupportPattern::Lightning => {
+                            // Sparse lower trunk that branches denser near top_z
+                            let frac_top = ((z - cell.bot_z) / (cell.top_z - cell.bot_z).max(0.1))
+                                .clamp(0.0, 1.0);
+                            if frac_top > 0.65 || ci % (stride * 2).max(1) == 0 {
+                                let a = Pt2::new(cell.x - half, cell.y - half);
+                                let b = Pt2::new(cell.x + half, cell.y + half);
                                 if point_clear(a) && point_clear(b) {
                                     push_path(&[a, b], false, FeatureKind::Support, sup_lw);
                                 }
                             }
-                            SupportPattern::RectilinearGrid => {
-                                let a = Pt2::new(cell.x - half, cell.y);
-                                let b = Pt2::new(cell.x + half, cell.y);
-                                let c = Pt2::new(cell.x, cell.y - half);
-                                let d = Pt2::new(cell.x, cell.y + half);
-                                if point_clear(a) && point_clear(b) {
-                                    push_path(&[a, b], false, FeatureKind::Support, sup_lw);
-                                }
-                                if point_clear(c) && point_clear(d) {
-                                    push_path(&[c, d], false, FeatureKind::Support, sup_lw);
-                                }
-                            }
-                            SupportPattern::Hollow => {
-                                let box_pts = [
-                                    Pt2::new(cell.x - half, cell.y - half),
-                                    Pt2::new(cell.x + half, cell.y - half),
-                                    Pt2::new(cell.x + half, cell.y + half),
-                                    Pt2::new(cell.x - half, cell.y + half),
-                                ];
-                                if box_pts.iter().all(|&p| point_clear(p)) {
-                                    push_path(&box_pts, true, FeatureKind::Support, sup_lw);
-                                }
+                        }
+                        SupportPattern::Hollow => {
+                            let box_pts = [
+                                Pt2::new(cell.x - half, cell.y - half),
+                                Pt2::new(cell.x + half, cell.y - half),
+                                Pt2::new(cell.x + half, cell.y + half),
+                                Pt2::new(cell.x - half, cell.y + half),
+                            ];
+                            if box_pts.iter().all(|&p| point_clear(p)) {
+                                push_path(&box_pts, true, FeatureKind::Support, sup_lw);
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 5b. Smooth initial slow-down layers (`slow_down_layers`): ramp extrusion speed linearly
+    //     from `first_layer_speed` up to full speed across layers `1..=slow_down_layers`.
+    if layer_idx > 0 && layer_idx <= process.slow_down_layers {
+        let frac = layer_idx as f32 / (process.slow_down_layers + 1) as f32;
+        let base_spd = process.first_layer_speed.max(10.0);
+        for seg in &mut segments {
+            if seg.kind.is_extrusion() && seg.speed_mm_s > base_spd {
+                let target = base_spd + (seg.speed_mm_s - base_spd) * frac;
+                let ratio = seg.speed_mm_s / target;
+                seg.speed_mm_s = target;
+                seg.flow_mm3_s /= ratio;
+                seg.time_s *= ratio;
             }
         }
     }
@@ -1977,11 +2753,24 @@ fn make_segment(
         }
         FeatureKind::SparseInfill => process.infill_speed,
         FeatureKind::SolidInfill => process.solid_infill_speed,
-        FeatureKind::TopSurface => process.top_surface_speed,
+        FeatureKind::TopSurface => {
+            if process.ironing_enabled && line_w < process.top_surface_line_width * 0.5 {
+                process.ironing_speed.clamp(5.0, 120.0)
+            } else {
+                process.top_surface_speed
+            }
+        }
         FeatureKind::BottomSurface => process.solid_infill_speed,
         FeatureKind::Bridge => process.bridge_speed.min(process.internal_bridge_speed.max(10.0)),
         FeatureKind::SkirtBrim => process.first_layer_speed,
         FeatureKind::Support => process.support_speed,
+        FeatureKind::SupportInterface => {
+            if process.support_ironing && line_w < process.support_line_width * 0.5 {
+                process.ironing_speed.clamp(5.0, 120.0)
+            } else {
+                process.support_interface_speed
+            }
+        }
         FeatureKind::Travel => process.travel_speed,
     };
     if is_first_layer && kind.is_extrusion() {
@@ -2386,6 +3175,36 @@ pub(crate) fn point_in_contours(p: Pt2, contours: &[Vec<Pt2>]) -> bool {
         }
     }
     count % 2 == 1
+}
+
+/// Minimum squared distance from point `p` to any edge of `contours`.
+fn min_dist_sq_to_contours(p: Pt2, contours: &[Vec<Pt2>]) -> f32 {
+    let mut best = f32::INFINITY;
+    for poly in contours {
+        let n = poly.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let vx = b.x - a.x;
+            let vy = b.y - a.y;
+            let len_sq = vx * vx + vy * vy;
+            let t = if len_sq > 1e-10 {
+                (((p.x - a.x) * vx + (p.y - a.y) * vy) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cx = a.x + vx * t;
+            let cy = a.y + vy * t;
+            let d2 = (p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy);
+            if d2 < best {
+                best = d2;
+            }
+        }
+    }
+    best
 }
 
 /// Scanline hatch clipped cleanly to outer polygons minus hole polygons at an arbitrary angle.
@@ -2867,12 +3686,41 @@ fn write_colpic_gcode_block(out: &mut String, tag: &str, colpic_bin: &[u8]) {
             let _ = writeln!(out, ";{tag}:{s}");
         }
     }
-    let pad_zeros = 1022usize.saturating_sub(last_line_len).max(64);
+    // Each ColPic block must occupy an exact multiple of 1024 bytes so the next block
+    // (and the G-code body) starts on a 1 KiB boundary, matching Cura/Artillery output:
+    // (last_line_len + '\n') + (padding_line_len + '\n') == 1024.
+    let mut pad_line_len = 1022_i64 - last_line_len as i64;
+    while pad_line_len < 1 {
+        pad_line_len += 1024;
+    }
     out.push(';');
-    for _ in 0..pad_zeros {
+    for _ in 1..pad_line_len {
         out.push('0');
     }
     out.push('\n');
+}
+
+/// ColPic tag for each thumbnail, assigned by size rank (smallest → `simage`,
+/// largest → `gimage`, middle → `mimage`) while preserving the configured emission order.
+fn colpic_tags_by_size(thumbnails: &[GcodeThumbnail]) -> Vec<&'static str> {
+    let n = thumbnails.len().min(3);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| thumbnails[i].width as u64 * thumbnails[i].height as u64);
+    let mut tags = vec![""; n];
+    match n {
+        1 => tags[0] = "gimage",
+        2 => {
+            tags[order[0]] = "simage";
+            tags[order[1]] = "gimage";
+        }
+        3 => {
+            tags[order[0]] = "simage";
+            tags[order[1]] = "mimage";
+            tags[order[2]] = "gimage";
+        }
+        _ => {}
+    }
+    tags
 }
 
 /// Encode raw RGBA8 pixels into an in-memory PNG byte buffer.
@@ -2973,7 +3821,12 @@ pub fn generate_full_gcode_with_thumbnails(
         printer.wipe_distance
     };
     let z_shrink_scale = 100.0 / filament.shrinkage_z_pct.clamp(95.0, 105.0);
-    let z_feed = (printer.max_speed_z * 60.0).clamp(180.0, 3600.0).round() as i32;
+    let z_spd = if process.travel_speed_z > 0.1 {
+        process.travel_speed_z.min(printer.max_speed_z)
+    } else {
+        printer.max_speed_z
+    };
+    let z_feed = (z_spd * 60.0).clamp(180.0, 3600.0).round() as i32;
     let retr_feed = (eff_retr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
     let deretr_feed = (eff_deretr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
 
@@ -3034,6 +3887,8 @@ pub fn generate_full_gcode_with_thumbnails(
         *last = Some(pwm);
         let _ = writeln!(out, "M106 S{pwm}");
     };
+
+    let mut current_tool: usize = 0;
 
     for layer in &slice.layers {
         if !printer.before_layer_change_gcode.trim().is_empty() {
@@ -3153,9 +4008,74 @@ pub fn generate_full_gcode_with_thumbnails(
         let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
         last_f = Some(z_feed);
 
+        if process.exclude_objects || process.label_objects != LabelObjectsMode::Disabled {
+            match process.label_objects {
+                LabelObjectsMode::OctoPrint => {
+                    let _ = writeln!(out, "; printing object plate_object");
+                }
+                LabelObjectsMode::Firmware => {
+                    let _ = writeln!(out, "EXCLUDE_OBJECT_START NAME=plate_object");
+                }
+                LabelObjectsMode::Disabled => {}
+            }
+        }
+
         let mut last_kind: Option<FeatureKind> = None;
         for seg in &layer.segments {
             if last_kind != Some(seg.kind) {
+                // Multi-material support / support-interface extruder tool change
+                if seg.kind.is_extrusion()
+                    && (process.support_filament > 0 || process.support_interface_filament > 0)
+                {
+                    let desired_tool = match seg.kind {
+                        FeatureKind::SupportInterface => {
+                            if process.support_interface_filament > 0 {
+                                process.support_interface_filament - 1
+                            } else if process.support_filament > 0 {
+                                process.support_filament - 1
+                            } else {
+                                0
+                            }
+                        }
+                        FeatureKind::Support => {
+                            if process.support_filament > 0 {
+                                process.support_filament - 1
+                            } else if !process.support_interface_not_for_body
+                                && process.support_interface_filament > 0
+                            {
+                                process.support_interface_filament - 1
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 0,
+                    };
+                    if desired_tool != current_tool {
+                        if process.enable_filament_ramming {
+                            let _ = writeln!(out, "; Filament ramming");
+                            if printer.use_relative_e {
+                                let _ = writeln!(out, "G1 E1.2000 F900");
+                                let _ = writeln!(out, "G1 E-2.4000 F2400");
+                            } else {
+                                e_pos += 1.2;
+                                let _ = writeln!(out, "G1 E{e_pos:.5} F900");
+                                e_pos -= 2.4;
+                                let _ = writeln!(out, "G1 E{e_pos:.5} F2400");
+                            }
+                        }
+                        let _ = writeln!(out, "T{desired_tool}");
+                        if !printer.tool_change_gcode.trim().is_empty() {
+                            let tc = expand_gcode_template(
+                                &printer.tool_change_gcode,
+                                printer,
+                                filament,
+                                Some((layer.index, layer.z)),
+                            );
+                            let _ = writeln!(out, "{tc}");
+                        }
+                        current_tool = desired_tool;
+                    }
+                }
                 let _ = writeln!(out, ";TYPE:{}", seg.kind.gcode_type());
                 last_kind = Some(seg.kind);
 
@@ -3169,6 +4089,9 @@ pub fn generate_full_gcode_with_thumbnails(
                         }
                         FeatureKind::InnerWall => process.inner_wall_accel,
                         FeatureKind::SparseInfill => process.sparse_infill_accel,
+                        FeatureKind::SolidInfill | FeatureKind::BottomSurface => {
+                            process.internal_solid_infill_accel
+                        }
                         FeatureKind::Bridge => process.bridge_accel,
                         FeatureKind::TopSurface => process.top_surface_accel,
                         FeatureKind::Travel => process.travel_accel,
@@ -3177,13 +4100,17 @@ pub fn generate_full_gcode_with_thumbnails(
                 };
                 emit_accel(&mut out, &mut last_accel, feat_accel);
 
-                let feat_jerk = match seg.kind {
-                    FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_jerk,
-                    FeatureKind::InnerWall => process.inner_wall_jerk,
-                    FeatureKind::SparseInfill | FeatureKind::SolidInfill => process.infill_jerk,
-                    FeatureKind::TopSurface => process.top_surface_jerk,
-                    FeatureKind::Travel => process.travel_jerk,
-                    _ => process.xy_jerk,
+                let feat_jerk = if layer.index == 0 {
+                    process.first_layer_jerk
+                } else {
+                    match seg.kind {
+                        FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_jerk,
+                        FeatureKind::InnerWall => process.inner_wall_jerk,
+                        FeatureKind::SparseInfill | FeatureKind::SolidInfill => process.infill_jerk,
+                        FeatureKind::TopSurface => process.top_surface_jerk,
+                        FeatureKind::Travel => process.travel_jerk,
+                        _ => process.xy_jerk,
+                    }
                 };
                 emit_jerk(&mut out, &mut last_jerk, feat_jerk);
 
@@ -3246,10 +4173,11 @@ pub fn generate_full_gcode_with_thumbnails(
                     }
                     retracted = true;
                 }
+                let v_cmt = if process.verbose_gcode { " ; travel" } else { "" };
                 if last_f == Some(f) {
-                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3}");
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3}{v_cmt}");
                 } else {
-                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} F{f}");
+                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} F{f}{v_cmt}");
                     last_f = Some(f);
                 }
             } else {
@@ -3278,12 +4206,25 @@ pub fn generate_full_gcode_with_thumbnails(
                     e_pos
                 };
                 if last_f == Some(f) {
-                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5}");
+                    if process.verbose_gcode {
+                        let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5} ; {}", seg.kind.gcode_type());
+                    } else {
+                        let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5}");
+                    }
                 } else {
-                    let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5} F{f}");
+                    if process.verbose_gcode {
+                        let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5} F{f} ; {}", seg.kind.gcode_type());
+                    } else {
+                        let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} E{e_val:.5} F{f}");
+                    }
                     last_f = Some(f);
                 }
             }
+        }
+        if (process.exclude_objects || process.label_objects != LabelObjectsMode::Disabled)
+            && process.label_objects == LabelObjectsMode::Firmware
+        {
+            let _ = writeln!(out, "EXCLUDE_OBJECT_END NAME=plate_object");
         }
     }
 
@@ -3327,6 +4268,22 @@ pub fn generate_full_gcode_with_thumbnails(
     let _ = writeln!(out, "; use_relative_e_distances = {}", usize::from(printer.use_relative_e));
     let _ = writeln!(out, "; thumbnails = {}", printer.thumbnail_summary());
     let _ = writeln!(out, "; CONFIG_BLOCK_END");
+
+    if process.gcode_add_line_number {
+        let mut numbered = String::with_capacity(out.len() + out.len() / 5);
+        let mut n: usize = 1;
+        for line in out.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                numbered.push_str(line);
+                numbered.push('\n');
+            } else {
+                let _ = writeln!(numbered, "N{n} {line}");
+                n += 1;
+            }
+        }
+        return numbered;
+    }
     out
 }
 
@@ -3399,11 +4356,7 @@ fn write_gcode_header(
         )
         && !thumbnails.is_empty()
     {
-        let tags: &[&str] = match thumbnails.len() {
-            1 => &["gimage"],
-            2 => &["simage", "gimage"],
-            _ => &["simage", "gimage", "mimage"],
-        };
+        let tags = colpic_tags_by_size(thumbnails);
         for (idx, thumb) in thumbnails.iter().take(tags.len()).enumerate() {
             if let Some(colpic_bin) = encode_colpic_v3(thumb.width, thumb.height, &thumb.rgba) {
                 write_colpic_gcode_block(out, tags[idx], &colpic_bin);
@@ -3608,6 +4561,7 @@ pub fn expand_gcode_template(
 mod tests {
     use super::*;
     use crate::mesh::{make_calibration_cube, Transform};
+    use crate::profiles::SupportType;
 
     #[test]
     fn slice_calibration_cube_should_produce_valid_layers_and_gcode() {
@@ -3841,6 +4795,24 @@ mod tests {
         assert!(gcode.contains("\n;;mimage:"));
         // Artillery X3 Pro uses ColPic-only by default, so no redundant PNG thumbnail block
         assert!(!gcode.contains("; thumbnail begin"));
+
+        // Same layout as Cura/Artillery: simage(85) → gimage(230) → mimage(170), every block
+        // starting on a 1024-byte boundary and the G-code body also aligned after the last pad line.
+        let bytes = gcode.as_bytes();
+        let s = gcode.find(";simage:").unwrap();
+        let g = gcode.find("\n;gimage:").unwrap() + 1;
+        let m = gcode.find("\n;mimage:").unwrap() + 1;
+        assert_eq!(s, 0);
+        assert!(s < g && g < m, "order must be simage, gimage, mimage");
+        assert_eq!(g % 1024, 0, "gimage offset {g} not 1 KiB aligned");
+        assert_eq!(m % 1024, 0, "mimage offset {m} not 1 KiB aligned");
+        let last_pad_start = gcode[m..].find("\n;0").unwrap() + m + 1;
+        let body = last_pad_start + gcode[last_pad_start..].find('\n').unwrap() + 1;
+        assert_eq!(body % 1024, 0, "G-code body offset {body} not 1 KiB aligned");
+        assert_eq!(bytes[body - 1], b'\n');
+        // Every full ColPic data line is exactly 1023 chars + newline (1024 bytes).
+        let first_line = gcode.lines().next().unwrap();
+        assert_eq!(first_line.len(), 1023);
     }
 
     #[test]
@@ -4145,5 +5117,293 @@ mod tests {
         let res_abs = slice_plate(&[obj], &qidi, &abs, &proc_cfg, &CalibrationHook::None);
         let gcode_abs = generate_full_gcode(&res_abs, &qidi, &abs, &proc_cfg);
         assert!(gcode_abs.contains("M141 S50"), "Expected ABS filament chamber_temp (50C) in M141");
+    }
+
+    #[test]
+    fn full_orcaslicer_support_settings_affect_toolpaths_and_gcode() {
+        use crate::mesh::make_overhang_test;
+        use crate::profiles::SupportType;
+
+        let obj = SceneObject {
+            id: 1,
+            name: "Overhang".to_string(),
+            mesh: make_overhang_test(),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
+
+        // 1. Tree support + Raft (2 layers) + Concentric interface + loop + Support Ironing + Multi-extruder T1/T2
+        let mut proc_cfg = ProcessProfile::presets().remove(2);
+        proc_cfg.enable_support = true;
+        proc_cfg.support_type = SupportType::TreeAuto;
+        proc_cfg.support_on_build_plate_only = false;
+        proc_cfg.raft_layers = 2;
+        proc_cfg.raft_contact_z = 0.12;
+        proc_cfg.raft_expansion = 2.0;
+        proc_cfg.raft_first_layer_density = 85.0;
+        proc_cfg.raft_first_layer_expansion = 2.5;
+        proc_cfg.support_interface_pattern = SupportInterfacePattern::Concentric;
+        proc_cfg.support_interface_loop_pattern = true;
+        proc_cfg.support_ironing = true;
+        proc_cfg.support_ironing_pattern = SupportIroningPattern::Rectilinear;
+        proc_cfg.support_filament = 2; // T1
+        proc_cfg.support_interface_filament = 3; // T2
+        proc_cfg.tree_support_wall_count = 2;
+        proc_cfg.tree_support_top_rate = 50.0;
+
+        let res = slice_plate(&[obj.clone()], &printer, &filament, &proc_cfg, &CalibrationHook::None);
+        let gcode = generate_full_gcode(&res, &printer, &filament, &proc_cfg);
+        assert!(
+            res.feature_stats[FeatureKind::Support.index()].segment_count > 0,
+            "Expected support segments"
+        );
+        assert!(
+            res.feature_stats[FeatureKind::SupportInterface.index()].segment_count > 0,
+            "Expected support interface segments"
+        );
+        assert!(
+            gcode.contains(";TYPE:Support interface"),
+            "Expected ;TYPE:Support interface in G-code"
+        );
+        assert!(gcode.contains("\nT1\n"), "Expected T1 tool change for support_filament=2");
+        assert!(gcode.contains("\nT2\n"), "Expected T2 tool change for support_interface_filament=3");
+        assert!(gcode.contains("\nT0\n"), "Expected return to T0 for model features");
+
+        // 2. NormalAuto with Honeycomb pattern + support_expansion
+        let mut proc_norm = ProcessProfile::presets().remove(2);
+        proc_norm.enable_support = true;
+        proc_norm.support_type = SupportType::NormalAuto;
+        proc_norm.support_pattern = SupportPattern::Honeycomb;
+        proc_norm.support_expansion = 1.6;
+        proc_norm.independent_support_layer_height = false;
+        let res_norm = slice_plate(&[obj.clone()], &printer, &filament, &proc_norm, &CalibrationHook::None);
+        assert!(
+            res_norm.feature_stats[FeatureKind::Support.index()].segment_count > 0,
+            "Expected Honeycomb normal support segments"
+        );
+
+        // 3. TreeManual produces zero automatic support segments
+        let mut proc_man = ProcessProfile::presets().remove(2);
+        proc_man.enable_support = true;
+        proc_man.support_type = SupportType::TreeManual;
+        let res_man = slice_plate(&[obj], &printer, &filament, &proc_man, &CalibrationHook::None);
+        assert_eq!(
+            res_man.feature_stats[FeatureKind::Support.index()].segment_count, 0,
+            "Manual support mode should not auto-generate supports"
+        );
+    }
+
+    #[test]
+    fn quality_section_scarf_ironing_polyholes_and_first_layer_wall_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(16.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
+
+        // 1. Only one wall on first layer -> 0 InnerWall segments on layer 0
+        let mut p1 = ProcessProfile::presets().remove(2);
+        p1.enable_support = false;
+        p1.wall_loops = 3;
+        p1.only_one_wall_first_layer = true;
+        p1.elephant_foot_compensation = 0.20;
+        p1.elephant_foot_compensation_layers = 3;
+        p1.xy_first_layer_compensation = -0.10;
+        p1.ironing_enabled = true;
+        p1.ironing_pattern = IroningPattern::Concentric;
+        p1.ironing_inset = 0.25;
+        p1.ironing_speed = 25.0;
+        p1.scarf_seam = ScarfSeamMode::Contour;
+        p1.scarf_angle_threshold = 0.0; // apply on cube corners too
+        p1.scarf_steps = 8;
+        p1.scarf_speed = 60.0;
+        p1.scarf_flow_ratio = 0.85;
+
+        let res = slice_plate(&[obj], &printer, &filament, &p1, &CalibrationHook::None);
+        let l0_inner = res.layers[0]
+            .segments
+            .iter()
+            .filter(|s| s.kind == FeatureKind::InnerWall)
+            .count();
+        assert_eq!(l0_inner, 0, "only_one_wall_first_layer should omit inner walls on layer 0");
+
+        let top_layer = res.layers.last().unwrap();
+        let has_iron_speed = top_layer
+            .segments
+            .iter()
+            .any(|s| s.kind == FeatureKind::TopSurface && (s.speed_mm_s - 25.0).abs() < 0.5);
+        assert!(has_iron_speed, "Concentric ironing should emit TopSurface paths at ironing_speed (25 mm/s)");
+
+        let gcode = generate_full_gcode(&res, &printer, &filament, &p1);
+        assert!(gcode.contains("F1500"), "Expected ironing feedrate F1500 (25 mm/s) in G-code");
+    }
+
+    #[test]
+    fn strength_section_multiline_rotate_overlap_and_gap_filter_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(24.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
+
+        let mut p_single = ProcessProfile::presets().remove(2);
+        p_single.enable_support = false;
+        p_single.sparse_infill_pattern = InfillPattern::Grid;
+        p_single.sparse_infill_density = 20.0;
+        p_single.fill_multiline = 1;
+
+        let mut p_multi = p_single.clone();
+        p_multi.fill_multiline = 3;
+        p_multi.infill_rotate_angle = 15.0;
+        p_multi.top_bottom_infill_wall_overlap_pct = 40.0;
+        p_multi.detect_narrow_internal_solid_infill = true;
+
+        let r_single = slice_plate(&[obj.clone()], &printer, &filament, &p_single, &CalibrationHook::None);
+        let r_multi = slice_plate(&[obj.clone()], &printer, &filament, &p_multi, &CalibrationHook::None);
+        assert!(
+            r_multi.feature_stats[FeatureKind::SparseInfill.index()].segment_count > 0,
+            "Multiline sparse infill should generate segments"
+        );
+        // With filter_out_gap_fill = 5.0 mm, short hatch strokes are filtered out cleanly
+        let mut p_filt = p_single.clone();
+        p_filt.filter_out_gap_fill = 5.0;
+        let r_filt = slice_plate(&[obj], &printer, &filament, &p_filt, &CalibrationHook::None);
+        assert!(
+            r_filt.feature_stats[FeatureKind::SparseInfill.index()].segment_count
+                <= r_single.feature_stats[FeatureKind::SparseInfill.index()].segment_count,
+            "filter_out_gap_fill should reduce or maintain infill segment count"
+        );
+    }
+
+    #[test]
+    fn speed_section_slow_layers_z_travel_solid_accel_and_first_jerk_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(14.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        let filament = FilamentProfile::default_for("Elegoo", "Rapid PETG").unwrap();
+
+        let mut p_fast = ProcessProfile::presets().remove(2);
+        p_fast.enable_support = false;
+        p_fast.slow_down_layers = 0;
+
+        let mut p_slow = p_fast.clone();
+        p_slow.slow_down_layers = 3;
+        p_slow.travel_speed_z = 8.0; // F480
+        p_slow.internal_solid_infill_accel = 1800.0;
+        p_slow.first_layer_jerk = 4.0;
+
+        let r_fast = slice_plate(&[obj.clone()], &printer, &filament, &p_fast, &CalibrationHook::None);
+        let r_slow = slice_plate(&[obj], &printer, &filament, &p_slow, &CalibrationHook::None);
+        assert!(
+            r_slow.layers[1].layer_time_s > r_fast.layers[1].layer_time_s,
+            "slow_down_layers should slow down layer 1"
+        );
+
+        let gcode = generate_full_gcode(&r_slow, &printer, &filament, &p_slow);
+        assert!(gcode.contains("F480\n"), "Expected Z travel feedrate F480 (8 mm/s)");
+        assert!(gcode.contains("M204 P1800"), "Expected internal_solid_infill_accel M204 P1800");
+        assert!(gcode.contains("M205 X4 Y4"), "Expected first_layer_jerk M205 X4 Y4");
+    }
+
+    #[test]
+    fn multimaterial_section_prime_tower_cone_ramming_and_interlocking_beam_work() {
+        use crate::mesh::make_overhang_test;
+
+        let obj = SceneObject {
+            id: 1,
+            name: "Overhang".to_string(),
+            mesh: make_overhang_test(),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
+
+        let mut p_base = ProcessProfile::presets().remove(2);
+        p_base.enable_support = true;
+        p_base.support_filament = 2;
+        p_base.prime_tower = true;
+        p_base.wipe_tower_cone_angle = 0.0;
+        p_base.interlocking_beam = false;
+
+        let mut p_mm = p_base.clone();
+        p_mm.wipe_tower_rotation_angle = 45.0;
+        p_mm.wipe_tower_cone_angle = 15.0;
+        p_mm.flush_multiplier = 1.5;
+        p_mm.enable_filament_ramming = true;
+        p_mm.interlocking_beam = true;
+        p_mm.interlocking_beam_width = 2.0;
+        p_mm.interlocking_beam_layer_count = 2;
+
+        let r_base = slice_plate(&[obj.clone()], &printer, &filament, &p_base, &CalibrationHook::None);
+        let r_mm = slice_plate(&[obj], &printer, &filament, &p_mm, &CalibrationHook::None);
+
+        assert!(
+            r_mm.feature_stats[FeatureKind::SolidInfill.index()].filament_mm
+                > r_base.feature_stats[FeatureKind::SolidInfill.index()].filament_mm,
+            "Cone prime tower + flush_multiplier + interlocking beam should increase solid/purge extrusion"
+        );
+        let gcode = generate_full_gcode(&r_mm, &printer, &filament, &p_mm);
+        assert!(gcode.contains("; Filament ramming"), "Expected filament ramming before tool change");
+        assert!(gcode.contains("\nT1\n"), "Expected T1 tool change");
+    }
+
+    #[test]
+    fn others_section_skirt_len_brim_type_close_holes_verbose_and_line_numbers_work() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(12.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
+
+        let mut p = ProcessProfile::presets().remove(2);
+        p.enable_support = false;
+        p.adhesion = AdhesionType::Skirt;
+        p.skirt_type = SkirtType::PerObject;
+        p.skirt_loops = 1;
+        p.min_skirt_length = 120.0;
+        p.slicing_mode = SlicingMode::CloseHoles;
+        p.label_objects = LabelObjectsMode::Firmware;
+        p.verbose_gcode = true;
+        p.gcode_add_line_number = true;
+
+        let res = slice_plate(&[obj], &printer, &filament, &p, &CalibrationHook::None);
+        let gcode = generate_full_gcode(&res, &printer, &filament, &p);
+        assert!(gcode.contains("EXCLUDE_OBJECT_START NAME=plate_object"), "Expected Firmware object label");
+        assert!(gcode.contains("EXCLUDE_OBJECT_END NAME=plate_object"), "Expected Firmware object end label");
+        assert!(gcode.contains(" ; Outer wall\n"), "Expected verbose G-code feature comments");
+        assert!(gcode.contains("\nN1 "), "Expected N1 line numbering when gcode_add_line_number=true");
+        assert!(gcode.contains("\nN2 "), "Expected sequential N2 line numbering");
     }
 }

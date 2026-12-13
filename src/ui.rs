@@ -13,17 +13,18 @@ use egui::{
 
 use crate::icons::{draw_animated_icon, draw_icon, paint_inline_icon, Icon};
 use crate::mesh::{
-    load_mesh_file, make_benchmark_boat, make_calibration_cube, make_cylinder_part,
-    make_flow_chips, make_overhang_test, make_pa_tower, make_parametric_bracket,
-    make_retraction_tower, make_temp_tower, make_volumetric_test, Bounds, SceneObject, Transform,
-    Vec3,
+    load_mesh_file, load_project_3mf, make_benchmark_boat, make_calibration_cube,
+    make_cylinder_part, make_flow_chips, make_overhang_test, make_pa_tower,
+    make_parametric_bracket, make_retraction_tower, make_temp_tower, make_volumetric_test,
+    save_project_3mf, Bounds, SceneObject, Transform, Vec3,
 };
 use crate::profiles::{
-    AdhesionType, BedShape, CalibrationHook, CounterboreBridging, DraftShieldMode, ExtruderType,
-    FilamentProfile, FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern, IroningType,
-    Kinematics, NozzleType, PrintSequence, PrinterProfile, ProcessProfile, ScarfSeamMode,
-    SeamPosition, SupportPattern, SupportStyle, SupportType, SurfacePattern, ThumbnailFormat,
-    WallGenerator, WallOrder, ZHopType,
+    AdhesionType, BedShape, BrimType, CalibrationHook, CounterboreBridging, DraftShieldMode,
+    ExtruderType, FilamentProfile, FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern,
+    IroningPattern, IroningType, Kinematics, LabelObjectsMode, NozzleType, PrintSequence,
+    PrinterProfile, ProcessProfile, ScarfSeamMode, SeamPosition, SkirtType, SlicingMode,
+    SupportInterfacePattern, SupportIroningPattern, SupportPattern, SupportStyle, SupportType,
+    SurfacePattern, ThumbnailFormat, WallGenerator, WallOrder, ZHopType,
 };
 use crate::slicer::{
     generate_full_gcode_with_thumbnails, generate_gcode_snippet, slice_plate,
@@ -558,6 +559,8 @@ pub struct FerriSlicerApp {
     left_panel_open: bool,
     right_panel_open: bool,
     profiles_expanded: bool,
+    printer_card_expanded: bool,
+    filament_card_expanded: bool,
     browser_expanded: bool,
     process_tab: ProcessTab,
 
@@ -604,6 +607,11 @@ pub struct FerriSlicerApp {
     filament_settings_tab: FilamentSettingsTab,
     filament_gcode_hook: usize,
     filament_copy_name: Option<String>,
+    project_path: Option<PathBuf>,
+    project_dirty: bool,
+    process_project_only: bool,
+    process_copy_name: Option<String>,
+    pending_open_project: Option<PathBuf>,
     db_search: String,
     db_filter: String,
     printer_combo_search: String,
@@ -627,12 +635,13 @@ impl FerriSlicerApp {
     pub fn new(config: LaunchConfig) -> Self {
         let mut printers = PrinterProfile::presets();
         let mut filaments = FilamentProfile::presets();
-        let processes = ProcessProfile::presets();
+        let mut processes = ProcessProfile::presets();
         let prefs = if config.screenshot_path.is_some() {
             AppPrefs::default()
         } else {
             PrinterProfile::load_overrides_into(&mut printers);
             FilamentProfile::load_overrides_into(&mut filaments);
+            ProcessProfile::load_overrides_into(&mut processes);
             load_app_prefs()
         };
         let active_printer = prefs
@@ -756,6 +765,8 @@ impl FerriSlicerApp {
             left_panel_open: true,
             right_panel_open: true,
             profiles_expanded: true,
+            printer_card_expanded: false,
+            filament_card_expanded: false,
             browser_expanded: true,
             process_tab: ProcessTab::Quality,
             printers,
@@ -792,6 +803,11 @@ impl FerriSlicerApp {
             filament_settings_tab: FilamentSettingsTab::Filament,
             filament_gcode_hook: 0,
             filament_copy_name: None,
+            project_path: None,
+            project_dirty: false,
+            process_project_only: false,
+            process_copy_name: None,
+            pending_open_project: None,
             db_search: String::new(),
             db_filter: "All".to_string(),
             printer_combo_search: String::new(),
@@ -988,6 +1004,299 @@ impl FerriSlicerApp {
             return;
         }
         FilamentProfile::save_overrides(&self.filaments);
+    }
+
+    fn persist_process_overrides(&self) {
+        if self.screenshot_path.is_some() {
+            return;
+        }
+        ProcessProfile::save_overrides(&self.processes);
+    }
+
+    fn serialize_project_metadata(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("# FerriSlicer 3MF Project Metadata\n");
+        let p = &self.printers[self.active_printer];
+        let f = &self.filaments[self.active_filament];
+        let proc = &self.processes[self.active_process];
+        let _ = writeln!(out, "\n[project]");
+        let _ = writeln!(out, "printer={}|{}", p.vendor, p.name);
+        let _ = writeln!(out, "filament={}|{}", f.vendor, f.name);
+        let _ = writeln!(out, "process_name={}", proc.name);
+
+        let _ = writeln!(out, "\n[process]");
+        proc.serialize_fields(&mut out);
+
+        for (idx, obj) in self.current_plate().objects.iter().enumerate() {
+            let _ = writeln!(out, "\n[object:{idx}]");
+            let _ = writeln!(out, "name={}", obj.name);
+            let _ = writeln!(
+                out,
+                "pos={},{},{}",
+                obj.transform.position.x, obj.transform.position.y, obj.transform.position.z
+            );
+            let _ = writeln!(
+                out,
+                "rot={},{},{}",
+                obj.transform.rotation_deg.x,
+                obj.transform.rotation_deg.y,
+                obj.transform.rotation_deg.z
+            );
+            let _ = writeln!(
+                out,
+                "scale={},{},{}",
+                obj.transform.scale.x, obj.transform.scale.y, obj.transform.scale.z
+            );
+            let _ = writeln!(out, "color={},{},{}", obj.color[0], obj.color[1], obj.color[2]);
+            let _ = writeln!(out, "visible={}", obj.visible);
+        }
+        out
+    }
+
+    /// Save the active project (meshes + transforms + project process settings) as a standard `.3mf`.
+    fn save_project_dialog(&mut self, force_save_as: bool) -> bool {
+        let target_path = if !force_save_as {
+            self.project_path.clone()
+        } else {
+            None
+        };
+        let path = match target_path {
+            Some(p) => Some(p),
+            None => {
+                let default_name = self
+                    .current_plate()
+                    .objects
+                    .first()
+                    .map(|o| {
+                        let stem = o.name.rsplit_once('.').map_or(o.name.as_str(), |(s, _)| s);
+                        format!("{stem}.3mf")
+                    })
+                    .unwrap_or_else(|| "project.3mf".to_string());
+                rfd::FileDialog::new()
+                    .set_title("Save FerriSlicer Project (.3mf)")
+                    .set_file_name(&default_name)
+                    .add_filter("3MF Project (*.3mf)", &["3mf", "3MF"])
+                    .save_file()
+            }
+        };
+        let Some(mut path) = path else {
+            return false;
+        };
+        if path.extension().is_none() {
+            path.set_extension("3mf");
+        }
+        let meta = self.serialize_project_metadata();
+        let objects = self.current_plate().objects.clone();
+        match save_project_3mf(&path, &objects, &meta) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project.3mf")
+                    .to_string();
+                self.project_path = Some(path.clone());
+                self.project_dirty = false;
+                self.recent_files.retain(|r| r.path != path);
+                self.recent_files.insert(
+                    0,
+                    RecentEntry {
+                        path,
+                        name: name.clone(),
+                        format: "3MF".to_string(),
+                        date_label: "Today".to_string(),
+                    },
+                );
+                self.recent_files.truncate(10);
+                save_recent_files(&self.recent_files);
+                self.status_message = format!("Saved project '{name}'");
+                true
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to save 3MF project: {err}");
+                false
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open 3MF Project (starts new project)")
+            .add_filter("3MF Project (*.3mf)", &["3mf", "3MF"])
+            .pick_file()
+        {
+            self.request_open_project_3mf(path);
+        }
+    }
+
+    fn request_open_project_3mf(&mut self, path: PathBuf) {
+        if self.project_dirty && !self.current_plate().objects.is_empty() {
+            self.pending_open_project = Some(path);
+        } else {
+            self.open_project_3mf_now(&path);
+        }
+    }
+
+    fn open_project_3mf_now(&mut self, path: &std::path::Path) {
+        match load_project_3mf(path) {
+            Ok(mut proj) => {
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project.3mf")
+                    .to_string();
+                let mut loaded_process: Option<(String, ProcessProfile)> = None;
+                let mut loaded_printer_key: Option<String> = None;
+                let mut loaded_filament_key: Option<String> = None;
+
+                if let Some(ref ini) = proj.metadata_ini {
+                    let mut section = String::new();
+                    let mut proc_name = self.processes[self.active_process].name.clone();
+                    let mut proc_cfg = ProcessProfile::presets().remove(2);
+                    let mut has_process = false;
+
+                    for raw_line in ini.lines() {
+                        let line = raw_line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                            section = sec.to_string();
+                            continue;
+                        }
+                        let Some((k, v)) = line.split_once('=') else { continue };
+                        if section == "project" {
+                            match k {
+                                "printer" => loaded_printer_key = Some(v.to_string()),
+                                "filament" => loaded_filament_key = Some(v.to_string()),
+                                "process_name" => proc_name = v.to_string(),
+                                _ => {}
+                            }
+                        } else if section == "process" {
+                            has_process = true;
+                            proc_cfg.apply_field(k, v);
+                        } else if let Some(idx_s) = section.strip_prefix("object:") {
+                            if let Ok(idx) = idx_s.parse::<usize>() {
+                                if let Some(obj) = proj.objects.get_mut(idx) {
+                                    match k {
+                                        "name" => obj.name = v.to_string(),
+                                        "pos" => {
+                                            let nums: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+                                            if nums.len() == 3 {
+                                                obj.transform.position = Vec3::new(nums[0], nums[1], nums[2]);
+                                            }
+                                        }
+                                        "rot" => {
+                                            let nums: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+                                            if nums.len() == 3 {
+                                                obj.transform.rotation_deg = Vec3::new(nums[0], nums[1], nums[2]);
+                                            }
+                                        }
+                                        "scale" => {
+                                            let nums: Vec<f32> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+                                            if nums.len() == 3 {
+                                                obj.transform.scale = Vec3::new(nums[0], nums[1], nums[2]);
+                                            }
+                                        }
+                                        "color" => {
+                                            let nums: Vec<u8> = v.split(',').filter_map(|s| s.parse().ok()).collect();
+                                            if nums.len() == 3 {
+                                                obj.color = [nums[0], nums[1], nums[2]];
+                                            }
+                                        }
+                                        "visible" => {
+                                            if let Ok(b) = v.parse() {
+                                                obj.visible = b;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_process {
+                        proc_cfg.name = proc_name.clone();
+                        loaded_process = Some((proc_name, proc_cfg));
+                    }
+                }
+
+                // Restore active printer & filament if present in project metadata
+                if let Some(ref key) = loaded_printer_key {
+                    if let Some(idx) = self
+                        .printers
+                        .iter()
+                        .position(|p| profile_key(&p.vendor, &p.name) == *key)
+                    {
+                        self.active_printer = idx;
+                    }
+                }
+                if let Some(ref key) = loaded_filament_key {
+                    if let Some(idx) = self
+                        .filaments
+                        .iter()
+                        .position(|f| profile_key(&f.vendor, &f.name) == *key)
+                    {
+                        self.active_filament = idx;
+                    }
+                }
+                // Restore project process settings (project-scoped without overwriting global defaults)
+                if let Some((pname, pcfg)) = loaded_process {
+                    if let Some(idx) = self.processes.iter().position(|p| p.name == pname) {
+                        self.active_process = idx;
+                        let differs_global = self.processes[idx].differs_from(&pcfg);
+                        self.processes[idx] = pcfg;
+                        self.process_project_only = differs_global;
+                    } else {
+                        self.processes.push(pcfg);
+                        self.active_process = self.processes.len() - 1;
+                        self.process_project_only = true;
+                    }
+                } else {
+                    self.process_project_only = false;
+                }
+
+                // Start fresh project plate
+                let mut plate = PlateDocument::new_empty(file_name.clone());
+                let fil_col = self.filaments[self.active_filament].color;
+                let has_meta = proj.metadata_ini.is_some();
+                for obj in &mut proj.objects {
+                    if !has_meta {
+                        obj.color = fil_col;
+                    }
+                    obj.filament_slot = self.active_filament;
+                }
+                plate.next_obj_id = proj.objects.len() + 1;
+                plate.selected_id = proj.objects.first().map(|o| o.id);
+                plate.objects = proj.objects;
+                if let Some(first) = plate.objects.first() {
+                    plate.camera.fit_bounds(first.world_bounds());
+                }
+                let obj_count = plate.objects.len();
+                self.plates = vec![plate];
+                self.active_plate = 0;
+                self.project_path = Some(path.to_path_buf());
+                self.project_dirty = false;
+                self.show_start_screen = false;
+                self.mode = WorkspaceMode::Prepare;
+
+                self.recent_files.retain(|r| r.path != path);
+                self.recent_files.insert(
+                    0,
+                    RecentEntry {
+                        path: path.to_path_buf(),
+                        name: file_name.clone(),
+                        format: "3MF".to_string(),
+                        date_label: "Today".to_string(),
+                    },
+                );
+                self.recent_files.truncate(10);
+                save_recent_files(&self.recent_files);
+                self.status_message = format!("Opened 3MF project '{file_name}' ({obj_count} objects)");
+            }
+            Err(err) => {
+                self.status_message = format!("Failed to open 3MF project: {err}");
+            }
+        }
     }
 
     fn run_slice(&mut self, switch_to_preview: bool) {
@@ -1194,11 +1503,57 @@ impl FerriSlicerApp {
 
     fn import_mesh_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import 3D Model")
+            .set_title("Import 3D Geometry into Current Plate")
             .add_filter("3D Models (STL, 3MF, OBJ)", &["stl", "STL", "3mf", "3MF", "obj", "OBJ"])
             .pick_file()
         {
-            self.load_path_into_plate(&path);
+            let is_3mf = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"));
+            if is_3mf {
+                // Importing a 3MF adds ONLY its geometry objects into the current plate
+                // without resetting the active project or changing process/printer settings.
+                match load_project_3mf(&path) {
+                    Ok(proj) => {
+                        let color = self.filaments[self.active_filament].color;
+                        let fil_slot = self.active_filament;
+                        let count = proj.objects.len();
+                        let plate = self.current_plate_mut();
+                        plate.push_undo();
+                        let mut last_id = None;
+                        for mut obj in proj.objects {
+                            let id = plate.next_obj_id;
+                            plate.next_obj_id += 1;
+                            obj.id = id;
+                            obj.color = color;
+                            obj.filament_slot = fil_slot;
+                            plate.objects.push(obj);
+                            last_id = Some(id);
+                        }
+                        if let Some(id) = last_id {
+                            plate.selected_id = Some(id);
+                        }
+                        plate.slice_result = None;
+                        self.project_dirty = true;
+                        self.show_start_screen = false;
+                        self.mode = WorkspaceMode::Prepare;
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("model.3mf");
+                        self.status_message = format!(
+                            "Imported {count} object(s) from '{name}' into current plate"
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!("Failed to import 3MF geometry: {err}");
+                    }
+                }
+            } else {
+                self.load_path_into_plate(&path);
+                self.project_dirty = true;
+            }
         }
     }
 
@@ -1250,7 +1605,7 @@ impl FerriSlicerApp {
                 match std::fs::write(&path, gcode) {
                     Ok(()) => {
                         self.status_message = format!(
-                            "Exported {} G-code ({thumb_lbl} PNG thumbnails) → {}",
+                            "Exported {} G-code ({thumb_lbl} PNG thumbnails) -> {}",
                             flavor_lbl,
                             path.file_name()
                                 .and_then(|s| s.to_str())
@@ -1446,6 +1801,14 @@ impl FerriSlicerApp {
         }
         if ctx.input(|i| i.key_pressed(Key::F1)) {
             self.shortcuts_open = !self.shortcuts_open;
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::O)) {
+            self.open_project_dialog();
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
+            self.save_project_dialog(ctx.input(|i| i.modifiers.shift));
             return;
         }
         if ctx.input(|i| i.modifiers.command && (i.key_pressed(Key::I) || i.key_pressed(Key::O))) {
@@ -1801,8 +2164,8 @@ impl eframe::App for FerriSlicerApp {
             if self.left_panel_open {
                 egui::SidePanel::left("solidcraft_left_panel")
                     .resizable(true)
-                    .default_width(278.0)
-                    .width_range(236.0..=360.0)
+                    .default_width(316.0)
+                    .width_range(260.0..=420.0)
                     .frame(
                         Frame::new()
                             .fill(tokens.bg_panel)
@@ -1882,6 +2245,9 @@ impl eframe::App for FerriSlicerApp {
         }
         if self.filament_settings_open {
             self.draw_filament_settings_modal(ctx, &tokens);
+        }
+        if self.pending_open_project.is_some() {
+            self.draw_unsaved_project_modal(ctx, &tokens);
         }
         if self.about_open {
             self.draw_about_modal(ctx, &tokens);
@@ -2169,7 +2535,14 @@ impl FerriSlicerApp {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
 
-            // File cluster
+            // File cluster: Open Project (.3mf) vs Save Project (.3mf) vs Import Geometry
+            if icon_pill_button(ui, Icon::Layers, "Open .3mf", false, tokens) {
+                self.open_project_dialog();
+            }
+            let save_lbl = if self.project_dirty { "Save .3mf •" } else { "Save .3mf" };
+            if icon_pill_button(ui, Icon::Export, save_lbl, self.project_dirty, tokens) {
+                self.save_project_dialog(false);
+            }
             if icon_pill_button(ui, Icon::Import, "Import", false, tokens) {
                 self.import_mesh_dialog();
             }
@@ -2302,33 +2675,104 @@ impl FerriSlicerApp {
 
     fn draw_left_panel(&mut self, ui: &mut Ui, tokens: &ThemeTokens) {
         ScrollArea::vertical().show(ui, |ui| {
-            // SECTION 1: PROFILES (Printer / Filament / Process)
-            if collapsible_section_header(
-                ui,
-                "PROFILES & PROCESS",
-                &mut self.profiles_expanded,
-                tokens,
-            ) {
-                ui.add_space(4.0);
+            // TOP PLATE HEADER BAR (always visible at the very top of the left sidebar)
+            {
+                let plate_title = self.plates[self.active_plate].title.clone();
+                let obj_count = self.plates[self.active_plate].objects.len();
+                let dirty_mark = if self.project_dirty { " *" } else { "" };
+                Frame::new()
+                    .fill(tokens.bg_app)
+                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            paint_inline_icon(ui, 14.0, Icon::Cube, tokens.accent);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{plate_title}{dirty_mark}"))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(tokens.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Frame::new()
+                                    .fill(tokens.bg_card)
+                                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(7, 1))
+                                    .show(ui, |ui| {
+                                        let lbl = if obj_count == 1 {
+                                            "1 obj".to_string()
+                                        } else {
+                                            format!("{obj_count} objs")
+                                        };
+                                        ui.label(
+                                            RichText::new(lbl)
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(tokens.text_secondary),
+                                        );
+                                    });
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            // SECTION 1: PROFILES & PROCESS
+            if self.profiles_expanded {
                 let mut dirty = false;
 
-                // Printer Selector Card + Sticky-Search Dropdown + Favorites + DB Modal
+                // Printer Selector Card (collapsible via double-click on header)
                 card_frame(tokens).show(ui, |ui| {
                     let printer_count = self.printers.len();
-                    let active_printer_key = {
+                    let (active_printer_key, active_printer_name) = {
                         let p = &self.printers[self.active_printer];
-                        profile_key(&p.vendor, &p.name)
+                        (profile_key(&p.vendor, &p.name), p.display_name())
                     };
                     let active_printer_fav = self.favorite_printers.contains(&active_printer_key);
                     let mut toggle_active_printer_fav = false;
+                    let mut toggle_printer_expand = false;
+
                     ui.horizontal(|ui| {
                         paint_inline_icon(ui, 14.0, Icon::Printer, tokens.accent);
-                        ui.label(
-                            RichText::new("Printer")
-                                .size(12.5)
-                                .strong()
-                                .color(tokens.text_secondary),
-                        );
+                        let title_text = if self.printer_card_expanded {
+                            "Printer".to_string()
+                        } else {
+                            active_printer_name.clone()
+                        };
+                        let title_max_w = (ui.available_width() - 96.0).max(80.0);
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(title_max_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title_text)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(if self.printer_card_expanded {
+                                                    tokens.text_secondary
+                                                } else {
+                                                    tokens.text_primary
+                                                }),
+                                        )
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                    )
+                                },
+                            )
+                            .inner
+                            .on_hover_text("Double-click to expand / collapse Printer card");
+                        if title_resp.double_clicked() {
+                            toggle_printer_expand = true;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_only_button_active(
                                 ui,
@@ -2364,6 +2808,9 @@ impl FerriSlicerApp {
                             }
                         });
                     });
+                    if toggle_printer_expand {
+                        self.printer_card_expanded = !self.printer_card_expanded;
+                    }
                     if toggle_active_printer_fav {
                         if active_printer_fav {
                             self.favorite_printers.remove(&active_printer_key);
@@ -2372,6 +2819,8 @@ impl FerriSlicerApp {
                         }
                         self.persist_prefs();
                     }
+                    if self.printer_card_expanded {
+                    ui.add_space(4.0);
                     // Sticky-search dropdown for Printers (search bar pinned outside ScrollArea)
                     let printer_popup_id = ui.make_persistent_id("printer_sticky_popup");
                     let trigger_w = (ui.available_width() - 4.0).max(160.0);
@@ -2584,16 +3033,18 @@ impl FerriSlicerApp {
                     if nozzle_changed {
                         self.persist_printer_overrides();
                     }
+                    } // end if self.printer_card_expanded
                 });
 
                 ui.add_space(5.0);
 
-                // Filament Selector Card + Sticky-Search Alphabetical Dropdown + Reset + DB Modal
+                // Filament Selector Card (collapsible via double-click on header)
                 card_frame(tokens).show(ui, |ui| {
                     let fil_count = self.filaments.len();
                     let active_fil = &self.filaments[self.active_filament];
                     let fil_rgb = active_fil.color;
                     let swatch = Color32::from_rgb(fil_rgb[0], fil_rgb[1], fil_rgb[2]);
+                    let active_fil_name = active_fil.display_name();
                     let factory_default =
                         FilamentProfile::default_for(&active_fil.vendor, &active_fil.name);
                     let is_modified = factory_default
@@ -2603,16 +3054,44 @@ impl FerriSlicerApp {
                     let active_fil_fav = self.favorite_filaments.contains(&active_fil_key);
                     let mut toggle_active_fil_fav = false;
                     let mut do_reset_material = false;
+                    let mut toggle_fil_expand = false;
 
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.5, swatch);
-                        ui.label(
-                            RichText::new("Filament")
-                                .size(12.5)
-                                .strong()
-                                .color(tokens.text_secondary),
-                        );
+                        let title_text = if self.filament_card_expanded {
+                            "Filament".to_string()
+                        } else {
+                            active_fil_name.clone()
+                        };
+                        let title_max_w = (ui.available_width() - 118.0).max(74.0);
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(title_max_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title_text)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(if self.filament_card_expanded {
+                                                    tokens.text_secondary
+                                                } else {
+                                                    tokens.text_primary
+                                                }),
+                                        )
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                    )
+                                },
+                            )
+                            .inner
+                            .on_hover_text("Double-click to expand / collapse Filament card");
+                        if title_resp.double_clicked() {
+                            toggle_fil_expand = true;
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_only_button_active(
                                 ui,
@@ -2657,6 +3136,9 @@ impl FerriSlicerApp {
                             }
                         });
                     });
+                    if toggle_fil_expand {
+                        self.filament_card_expanded = !self.filament_card_expanded;
+                    }
                     if toggle_active_fil_fav {
                         if active_fil_fav {
                             self.favorite_filaments.remove(&active_fil_key);
@@ -2675,6 +3157,8 @@ impl FerriSlicerApp {
                         }
                     }
 
+                    if self.filament_card_expanded {
+                    ui.add_space(4.0);
                     // Sticky-search dropdown for Filaments (search bar pinned outside ScrollArea)
                     let fil_popup_id = ui.make_persistent_id("filament_sticky_popup");
                     let trigger_w = (ui.available_width() - 4.0).max(160.0);
@@ -2946,30 +3430,42 @@ impl FerriSlicerApp {
                     if warn_nozzle {
                         ui.label(
                             RichText::new(format!(
-                                "⚠ Exceeds printer max nozzle ({printer_max_nozzle:.0}°C)"
+                                "[!] Exceeds printer max nozzle ({printer_max_nozzle:.0}°C)"
                             ))
-                            .size(11.3)
+                            .size(11.8)
                             .color(tokens.danger),
                         );
                     } else if warn_enclosure {
                         ui.label(
-                            RichText::new("⚠ Enclosure recommended for this material")
-                                .size(11.3)
+                            RichText::new("[!] Enclosure recommended for this material")
+                                .size(11.8)
                                 .color(tokens.warning),
                         );
                     } else if warn_abrasive {
                         ui.label(
-                            RichText::new("ℹ Abrasive composite — hardened nozzle advised")
-                                .size(11.3)
+                            RichText::new("[i] Abrasive composite - hardened nozzle advised")
+                                .size(11.8)
                                 .color(tokens.warning),
                         );
                     }
+                    } // end if self.filament_card_expanded
                 });
 
                 ui.add_space(5.0);
 
-                // Process Preset + 6-Tab Comprehensive 3D Printing Parameters Card (90+ settings)
+                // Process Preset + 7-Tab Comprehensive 3D Printing Parameters Card (140+ settings)
                 card_frame(tokens).show(ui, |ui| {
+                    let proc_name = self.processes[self.active_process].name.clone();
+                    let proc_factory = ProcessProfile::default_for(&proc_name);
+                    let proc_modified = proc_factory
+                        .as_ref()
+                        .map_or(true, |def| self.processes[self.active_process].differs_from(def));
+                    let mut do_save_global = false;
+                    let mut do_keep_project = false;
+                    let mut do_start_copy = false;
+                    let mut do_reset_proc = false;
+                    let mut do_delete_proc = false;
+
                     ui.horizontal(|ui| {
                         paint_inline_icon(ui, 14.0, Icon::Layers, tokens.accent);
                         ui.label(
@@ -2978,24 +3474,211 @@ impl FerriSlicerApp {
                                 .strong()
                                 .color(tokens.text_secondary),
                         );
+                        if self.process_project_only {
+                            Frame::new()
+                                .fill(tokens.accent_soft)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Project")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(tokens.accent),
+                                    );
+                                });
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button("Best Defaults")
-                                .on_hover_text("Reset active process preset to recommended best defaults")
-                                .clicked()
+                            if proc_factory.is_some() {
+                                if icon_only_button_active(
+                                    ui,
+                                    Icon::Reset,
+                                    "Reset active process preset to factory defaults",
+                                    proc_modified,
+                                    tokens,
+                                ) {
+                                    do_reset_proc = true;
+                                }
+                            } else if self.processes.len() > 1
+                                && icon_only_button_active(
+                                    ui,
+                                    Icon::Trash,
+                                    "Delete this custom process preset",
+                                    false,
+                                    tokens,
+                                )
                             {
-                                let defaults = ProcessProfile::presets();
-                                if let Some(def) = defaults.get(self.active_process) {
-                                    self.processes[self.active_process] = def.clone();
-                                    dirty = true;
+                                do_delete_proc = true;
+                            }
+
+                            let save_popup_id = ui.make_persistent_id("process_save_popup");
+                            let save_label = if proc_modified { "Save *" } else { "Save" };
+                            let (save_rect, save_resp) =
+                                ui.allocate_exact_size(vec2(66.0, 24.0), egui::Sense::click());
+                            let save_bg = if proc_modified {
+                                tokens.accent
+                            } else if save_resp.hovered() {
+                                tokens.bg_hover
+                            } else {
+                                tokens.bg_input
+                            };
+                            let save_fg = if proc_modified {
+                                tokens.accent_text
+                            } else {
+                                tokens.text_primary
+                            };
+                            ui.painter()
+                                .rect_filled(save_rect, CornerRadius::same(5), save_bg);
+                            ui.painter().rect_stroke(
+                                save_rect,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0_f32, tokens.border_subtle),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                egui::pos2(save_rect.left() + 8.0, save_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                save_label,
+                                FontId::proportional(12.0),
+                                save_fg,
+                            );
+                            let chev_rect = egui::Rect::from_center_size(
+                                egui::pos2(save_rect.right() - 11.0, save_rect.center().y),
+                                vec2(11.0, 11.0),
+                            );
+                            draw_icon(ui.painter(), chev_rect, Icon::ChevronDown, save_fg);
+                            let save_resp = save_resp.on_hover_text(
+                                "Save process settings globally, as a copy, or for this project only",
+                            );
+                            if save_resp.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(save_popup_id));
+                            }
+                            egui::popup_below_widget(
+                                ui,
+                                save_popup_id,
+                                &save_resp,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(224.0);
+                                    if ui
+                                        .button("Save to Global Preset")
+                                        .on_hover_text("Persist changes to ~/.config/ferrislicer/processes_overrides.ini for all future projects")
+                                        .clicked()
+                                    {
+                                        do_save_global = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if ui
+                                        .button("Save as New Global Copy...")
+                                        .on_hover_text("Create a new custom global process preset (keeps original intact)")
+                                        .clicked()
+                                    {
+                                        do_start_copy = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button("Keep in Project Only (.3mf)")
+                                        .on_hover_text("Keep changes only for this .3mf project without modifying global presets")
+                                        .clicked()
+                                    {
+                                        do_keep_project = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                    if do_save_global {
+                        self.process_project_only = false;
+                        self.persist_process_overrides();
+                        self.status_message = format!("Saved process '{proc_name}' globally");
+                    }
+                    if do_keep_project {
+                        self.process_project_only = true;
+                        self.project_dirty = true;
+                        self.status_message =
+                            "Process changes kept in this project only (save as .3mf to store)"
+                                .to_string();
+                    }
+                    if do_start_copy {
+                        let mut n = 1usize;
+                        let suggested = loop {
+                            let cand = if n == 1 {
+                                format!("{proc_name} (Copy)")
+                            } else {
+                                format!("{proc_name} (Copy {n})")
+                            };
+                            if !self.processes.iter().any(|pr| pr.name == cand) {
+                                break cand;
+                            }
+                            n += 1;
+                        };
+                        self.process_copy_name = Some(suggested);
+                    }
+                    if do_reset_proc {
+                        if let Some(def) = proc_factory {
+                            let lbl = def.name.clone();
+                            self.processes[self.active_process] = def;
+                            self.process_project_only = false;
+                            self.persist_process_overrides();
+                            dirty = true;
+                            self.status_message = format!("Restored factory defaults for '{lbl}'");
+                        }
+                    }
+                    if do_delete_proc && self.processes.len() > 1 {
+                        let removed = self.processes.remove(self.active_process);
+                        self.active_process = self.active_process.min(self.processes.len() - 1);
+                        self.process_project_only = false;
+                        self.persist_process_overrides();
+                        dirty = true;
+                        self.status_message = format!("Deleted custom process '{}'", removed.name);
+                    }
+
+                    // Inline Save-as-Copy prompt bar for Process
+                    if self.process_copy_name.is_some() {
+                        let mut confirm_copy = false;
+                        let mut cancel_copy = false;
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if let Some(ref mut buf) = self.process_copy_name {
+                                let edit = ui.add_sized(
+                                    vec2((ui.available_width() - 88.0).max(90.0), 22.0),
+                                    egui::TextEdit::singleline(buf).hint_text("Copy name..."),
+                                );
+                                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    confirm_copy = true;
+                                }
+                            }
+                            if ui.small_button("Create").clicked() {
+                                confirm_copy = true;
+                            }
+                            if ui.small_button("×").clicked() {
+                                cancel_copy = true;
+                            }
+                        });
+                        if confirm_copy {
+                            if let Some(raw) = self.process_copy_name.take() {
+                                let trimmed = raw.trim().to_string();
+                                if !trimmed.is_empty()
+                                    && !self.processes.iter().any(|pr| pr.name == trimmed)
+                                {
+                                    let mut copy = self.processes[self.active_process].clone();
+                                    copy.name = trimmed.clone();
+                                    self.processes.push(copy);
+                                    self.active_process = self.processes.len() - 1;
+                                    self.process_project_only = false;
+                                    self.persist_process_overrides();
                                     self.status_message = format!(
-                                        "Restored recommended defaults for '{}'",
-                                        def.name
+                                        "Created global process copy '{trimmed}' (original kept intact)"
                                     );
                                 }
                             }
-                        });
-                    });
+                        } else if cancel_copy {
+                            self.process_copy_name = None;
+                        }
+                    }
                     egui::ComboBox::from_id_salt("process_combo")
                         .width(ui.available_width() - 4.0)
                         .selected_text(&self.processes[self.active_process].name)
@@ -3028,29 +3711,40 @@ impl FerriSlicerApp {
                     let filter_q = self.settings_filter.trim().to_ascii_lowercase();
                     let filtering = !filter_q.is_empty();
                     if !filtering {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                            for tab in ProcessTab::ALL {
-                                let active = self.process_tab == tab;
-                                let b = egui::Button::new(
-                                    RichText::new(tab.label()).size(11.3).color(if active {
-                                        tokens.accent_text
-                                    } else {
-                                        tokens.text_muted
-                                    }),
-                                )
-                                .fill(if active {
-                                    tokens.accent
-                                } else {
-                                    tokens.bg_input
-                                })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4));
-                                if ui.add(b).clicked() {
-                                    self.process_tab = tab;
-                                }
-                            }
-                        });
+                        Frame::new()
+                            .fill(tokens.bg_app)
+                            .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                    for tab in ProcessTab::ALL {
+                                        let active = self.process_tab == tab;
+                                        let b = egui::Button::new(
+                                            RichText::new(tab.label())
+                                                .size(12.2)
+                                                .strong()
+                                                .color(if active {
+                                                    tokens.accent_text
+                                                } else {
+                                                    tokens.text_secondary
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            tokens.accent
+                                        } else {
+                                            tokens.bg_card
+                                        })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(5));
+                                        if ui.add(b).clicked() {
+                                            self.process_tab = tab;
+                                        }
+                                    }
+                                });
+                            });
                     }
 
                     ui.add_space(5.0);
@@ -3106,7 +3800,7 @@ impl FerriSlicerApp {
                             dirty |= param_enum(ui, "Seam position", "seam_cb", &mut proc.seam_position, &SeamPosition::ALL, |v| v.label(), tokens);
                         }
                         if want("Staggered inner seams") {
-                            dirty |= ui.checkbox(&mut proc.staggered_inner_seams, "Staggered inner seams").changed();
+                            dirty |= param_toggle(ui, "Staggered inner seams", &mut proc.staggered_inner_seams, tokens);
                         }
                         if want("Seam gap percentage") {
                             dirty |= param_drag(ui, "Seam gap", &mut proc.seam_gap_pct, 1.0, 0.0..=40.0, "%", tokens);
@@ -3118,33 +3812,98 @@ impl FerriSlicerApp {
                             if want("Scarf length") {
                                 dirty |= param_drag(ui, "Scarf length", &mut proc.scarf_length, 0.5, 2.0..=30.0, " mm", tokens);
                             }
+                            if want("Scarf angle threshold") {
+                                dirty |= param_drag(ui, "Scarf angle thresh.", &mut proc.scarf_angle_threshold, 1.0, 0.0..=180.0, "°", tokens);
+                            }
+                            if want("Scarf steps") {
+                                dirty |= param_usize(ui, "Scarf steps", &mut proc.scarf_steps, 2..=30, tokens);
+                            }
+                            if want("Scarf speed") {
+                                dirty |= param_drag(ui, "Scarf speed", &mut proc.scarf_speed, 2.0, 20.0..=100.0, "%", tokens);
+                            }
+                            if want("Scarf flow ratio") {
+                                dirty |= param_drag(ui, "Scarf flow ratio", &mut proc.scarf_flow_ratio, 0.02, 0.50..=1.20, "", tokens);
+                            }
+                        }
+                        if want("Role based wipe speed") {
+                            dirty |= param_toggle(ui, "Role-based wipe speed", &mut proc.role_based_wipe_speed, tokens);
+                        }
+                        if want("Wipe speed") {
+                            dirty |= param_drag(ui, "Wipe speed", &mut proc.wipe_speed_pct, 2.0, 10.0..=150.0, "%", tokens);
+                        }
+                        if want("Wipe on loops") {
+                            dirty |= param_toggle(ui, "Wipe on loops", &mut proc.wipe_on_loops, tokens);
+                        }
+                        if want("Wipe inward") {
+                            dirty |= param_toggle(ui, "Wipe inward", &mut proc.wipe_inward, tokens);
+                        }
+                        if want("Wipe before external loop") {
+                            dirty |= param_toggle(ui, "Wipe before external loop", &mut proc.wipe_before_external_loop, tokens);
                         }
                         if want("Wall generator Arachne Classic") {
                             dirty |= param_enum(ui, "Wall generator", "wgen_cb", &mut proc.wall_generator, &WallGenerator::ALL, |v| v.label(), tokens);
+                        }
+                        if proc.wall_generator == WallGenerator::Arachne || filtering {
+                            if want("Wall transition length") {
+                                dirty |= param_drag(ui, "Transition length", &mut proc.wall_transition_length_pct, 2.0, 20.0..=200.0, "%", tokens);
+                            }
+                            if want("Wall transition threshold angle") {
+                                dirty |= param_drag(ui, "Transition angle", &mut proc.wall_transition_threshold_angle, 1.0, 1.0..=60.0, "°", tokens);
+                            }
+                            if want("Min wall width") {
+                                dirty |= param_drag(ui, "Min wall width", &mut proc.min_wall_width_pct, 2.0, 50.0..=100.0, "%", tokens);
+                            }
+                            if want("Min feature size Arachne") {
+                                dirty |= param_drag(ui, "Min feature size", &mut proc.min_feature_size_pct, 1.0, 5.0..=100.0, "%", tokens);
+                            }
+                        }
+                        if want("Only one wall on first layer") {
+                            dirty |= param_toggle(ui, "Only one wall first layer", &mut proc.only_one_wall_first_layer, tokens);
+                        }
+                        if want("Extra perimeters on overhangs") {
+                            dirty |= param_toggle(ui, "Extra perimeters overhangs", &mut proc.extra_perimeters_on_overhangs, tokens);
                         }
                         if want("Wall printing order") {
                             dirty |= param_enum(ui, "Wall order", "word_cb", &mut proc.wall_order, &WallOrder::ALL, |v| v.label(), tokens);
                         }
                         if want("Precise wall") {
-                            dirty |= ui.checkbox(&mut proc.precise_wall, "Precise outer wall").changed();
+                            dirty |= param_toggle(ui, "Precise outer wall", &mut proc.precise_wall, tokens);
                         }
                         if want("Precise Z height") {
-                            dirty |= ui.checkbox(&mut proc.precise_z_height, "Precise Z height").changed();
+                            dirty |= param_toggle(ui, "Precise Z height", &mut proc.precise_z_height, tokens);
                         }
                         if want("Arc fitting G2 G3") {
-                            dirty |= ui.checkbox(&mut proc.arc_fitting, "Arc fitting (G2/G3)").changed();
+                            dirty |= param_toggle(ui, "Arc fitting (G2/G3)", &mut proc.arc_fitting, tokens);
                         }
                         if want("Resolution tolerance") {
                             dirty |= param_drag(ui, "Resolution", &mut proc.resolution_mm, 0.002, 0.002..=0.10, " mm", tokens);
                         }
+                        if want("Slice gap closing radius") {
+                            dirty |= param_drag(ui, "Gap closing radius", &mut proc.slice_gap_closing_radius, 0.005, 0.0..=0.25, " mm", tokens);
+                        }
+                        if want("Overhang reverse curling") {
+                            dirty |= param_toggle(ui, "Reverse on overhang", &mut proc.overhang_reverse, tokens);
+                        }
+                        if (proc.overhang_reverse || filtering) && want("Overhang reverse threshold") {
+                            dirty |= param_drag(ui, "Reverse threshold", &mut proc.overhang_reverse_threshold_pct, 2.0, 10.0..=100.0, "%", tokens);
+                        }
                         if want("Elephant foot compensation") {
                             dirty |= param_drag(ui, "Elephant foot comp.", &mut proc.elephant_foot_compensation, 0.01, 0.0..=1.0, " mm", tokens);
+                        }
+                        if want("Elephant foot compensation layers") {
+                            dirty |= param_usize(ui, "Elephant foot layers", &mut proc.elephant_foot_compensation_layers, 1..=5, tokens);
+                        }
+                        if want("X-Y first layer compensation") {
+                            dirty |= param_drag(ui, "X-Y first layer comp.", &mut proc.xy_first_layer_compensation, 0.01, -0.50..=0.50, " mm", tokens);
                         }
                         if want("X-Y contour compensation") {
                             dirty |= param_drag(ui, "X-Y contour comp.", &mut proc.xy_contour_compensation, 0.01, -1.0..=1.0, " mm", tokens);
                         }
                         if want("X-Y hole compensation") {
                             dirty |= param_drag(ui, "X-Y hole comp.", &mut proc.xy_hole_compensation, 0.01, -1.0..=1.0, " mm", tokens);
+                        }
+                        if want("Convert holes to polyholes") {
+                            dirty |= param_toggle(ui, "Convert holes to polyholes", &mut proc.convert_holes_to_polyholes, tokens);
                         }
                         if want("Bridge flow") {
                             dirty |= param_drag(ui, "Bridge flow", &mut proc.bridge_flow, 0.02, 0.5..=1.3, "", tokens);
@@ -3164,10 +3923,8 @@ impl FerriSlicerApp {
                         if want("Avoid crossing wall detour") {
                             dirty |= ui.checkbox(&mut proc.avoid_crossing_wall, "Avoid crossing walls").changed();
                         }
-                        if proc.avoid_crossing_wall || filtering {
-                            if want("Avoid crossing wall max detour") {
-                                dirty |= param_drag(ui, "Max detour (0=∞)", &mut proc.avoid_crossing_wall_max_detour, 5.0, 0.0..=300.0, " mm", tokens);
-                            }
+                        if (proc.avoid_crossing_wall || filtering) && want("Avoid crossing wall max detour") {
+                            dirty |= param_drag(ui, "Max detour (0=off)", &mut proc.avoid_crossing_wall_max_detour, 5.0, 0.0..=300.0, " mm", tokens);
                         }
 
                         if !filtering {
@@ -3193,6 +3950,15 @@ impl FerriSlicerApp {
                             if want("Ironing type") {
                                 dirty |= param_enum(ui, "Ironing type", "iron_cb", &mut proc.ironing_type, &IroningType::ALL, |v| v.label(), tokens);
                             }
+                            if want("Ironing pattern rectilinear concentric") {
+                                dirty |= param_enum(ui, "Ironing pattern", "ironpat_cb", &mut proc.ironing_pattern, &IroningPattern::ALL, |v| v.label(), tokens);
+                            }
+                            if want("Ironing angle") {
+                                dirty |= param_drag(ui, "Ironing angle (-1=Auto)", &mut proc.ironing_angle, 5.0, -1.0..=180.0, "°", tokens);
+                            }
+                            if want("Ironing inset") {
+                                dirty |= param_drag(ui, "Ironing inset", &mut proc.ironing_inset, 0.02, 0.0..=2.0, " mm", tokens);
+                            }
                             if want("Ironing speed") {
                                 dirty |= param_drag(ui, "Ironing speed", &mut proc.ironing_speed, 1.0, 10.0..=80.0, " mm/s", tokens);
                             }
@@ -3200,7 +3966,7 @@ impl FerriSlicerApp {
                                 dirty |= param_drag(ui, "Ironing flow", &mut proc.ironing_flow_pct, 1.0, 2.0..=30.0, "%", tokens);
                             }
                             if want("Ironing line spacing") {
-                                dirty |= param_drag(ui, "Ironing spacing", &mut proc.ironing_spacing, 0.01, 0.10..=0.40, " mm", tokens);
+                                dirty |= param_drag(ui, "Ironing spacing", &mut proc.ironing_spacing, 0.01, 0.08..=0.40, " mm", tokens);
                             }
                         }
                     }
@@ -3246,6 +4012,15 @@ impl FerriSlicerApp {
                         if want("Bottom surface pattern") {
                             dirty |= param_enum(ui, "Bottom pattern", "botpat_cb", &mut proc.bottom_surface_pattern, &SurfacePattern::ALL, |v| v.label(), tokens);
                         }
+                        if want("Internal solid infill pattern") {
+                            dirty |= param_enum(ui, "Internal solid pattern", "intsol_cb", &mut proc.internal_solid_infill_pattern, &SurfacePattern::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Infill anchor length") {
+                            dirty |= param_drag(ui, "Infill anchor", &mut proc.infill_anchor_mm, 5.0, 0.0..=1000.0, " mm", tokens);
+                        }
+                        if want("Max infill anchor length") {
+                            dirty |= param_drag(ui, "Max infill anchor", &mut proc.infill_anchor_max_mm, 1.0, 0.0..=200.0, " mm", tokens);
+                        }
 
                         if !filtering {
                             sub_heading(ui, "SPARSE INFILL", tokens);
@@ -3256,17 +4031,32 @@ impl FerriSlicerApp {
                         if want("Sparse infill pattern gyroid grid cubic honeycomb") {
                             dirty |= param_enum(ui, "Infill pattern", "infill_pat", &mut proc.sparse_infill_pattern, &InfillPattern::ALL, |v| v.label(), tokens);
                         }
+                        if want("Sparse infill multiline") {
+                            dirty |= param_usize(ui, "Infill multiline", &mut proc.fill_multiline, 1..=4, tokens);
+                        }
                         if want("Infill wall overlap") {
                             dirty |= param_drag(ui, "Infill/wall overlap", &mut proc.infill_wall_overlap_pct, 1.0, 0.0..=50.0, "%", tokens);
                         }
+                        if want("Top bottom infill wall overlap") {
+                            dirty |= param_drag(ui, "Top/bot wall overlap", &mut proc.top_bottom_infill_wall_overlap_pct, 1.0, 0.0..=60.0, "%", tokens);
+                        }
                         if want("Infill direction angle") {
                             dirty |= param_drag(ui, "Infill angle", &mut proc.infill_direction_deg, 5.0, 0.0..=180.0, "°", tokens);
+                        }
+                        if want("Infill rotate angle per layer") {
+                            dirty |= param_drag(ui, "Rotate angle/layer", &mut proc.infill_rotate_angle, 5.0, 0.0..=180.0, "°", tokens);
                         }
                         if want("Infill combination layers") {
                             dirty |= param_usize(ui, "Infill combination", &mut proc.infill_combination, 1..=4, tokens);
                         }
                         if want("Solid infill threshold area") {
                             dirty |= param_drag(ui, "Solid thresh. area", &mut proc.solid_infill_threshold_area, 1.0, 0.0..=200.0, " mm²", tokens);
+                        }
+                        if want("Detect narrow internal solid infill") {
+                            dirty |= param_toggle(ui, "Detect narrow solid infill", &mut proc.detect_narrow_internal_solid_infill, tokens);
+                        }
+                        if want("Filter out tiny gaps") {
+                            dirty |= param_drag(ui, "Filter out tiny gaps", &mut proc.filter_out_gap_fill, 0.1, 0.0..=5.0, " mm", tokens);
                         }
                     }
 
@@ -3280,6 +4070,9 @@ impl FerriSlicerApp {
                         }
                         if want("First layer infill speed") {
                             dirty |= param_drag(ui, "First layer infill", &mut proc.first_layer_infill_speed, 5.0, 20.0..=200.0, " mm/s", tokens);
+                        }
+                        if want("Number of slow layers") {
+                            dirty |= param_usize(ui, "Slow layers", &mut proc.slow_down_layers, 0..=10, tokens);
                         }
                         if want("Outer wall speed") {
                             dirty |= param_drag(ui, "Outer wall", &mut proc.outer_wall_speed, 5.0, 20.0..=400.0, " mm/s", tokens);
@@ -3320,12 +4113,18 @@ impl FerriSlicerApp {
                         if want("Travel speed") {
                             dirty |= param_drag(ui, "Travel", &mut proc.travel_speed, 10.0, 80.0..=800.0, " mm/s", tokens);
                         }
+                        if want("Initial layer travel speed") {
+                            dirty |= param_drag(ui, "1st layer travel", &mut proc.initial_layer_travel_speed_pct, 5.0, 20.0..=150.0, "%", tokens);
+                        }
 
                         if !filtering {
                             sub_heading(ui, "OVERHANG SPEEDS", tokens);
                         }
                         if want("Enable overhang speed") {
-                            dirty |= ui.checkbox(&mut proc.enable_overhang_speed, "Slow down for overhangs").changed();
+                            dirty |= param_toggle(ui, "Slow down for overhangs", &mut proc.enable_overhang_speed, tokens);
+                        }
+                        if want("Slow down for curled perimeters") {
+                            dirty |= param_toggle(ui, "Slow down curled perimeters", &mut proc.slowdown_for_curled_perimeters, tokens);
                         }
                         if want("Overhang speed 10-25%") {
                             dirty |= param_drag(ui, "Overhang 10-25%", &mut proc.overhang_speed_10_25, 2.0, 10.0..=150.0, " mm/s", tokens);
@@ -3355,6 +4154,12 @@ impl FerriSlicerApp {
                         if want("Sparse infill acceleration") {
                             dirty |= param_drag(ui, "Sparse infill accel", &mut proc.sparse_infill_accel, 250.0, 500.0..=35_000.0, " mm/s²", tokens);
                         }
+                        if want("Internal solid infill acceleration") {
+                            dirty |= param_drag(ui, "Internal solid accel", &mut proc.internal_solid_infill_accel, 250.0, 500.0..=25_000.0, " mm/s²", tokens);
+                        }
+                        if want("Travel speed Z") {
+                            dirty |= param_drag(ui, "Z travel speed (0=Auto)", &mut proc.travel_speed_z, 1.0, 0.0..=60.0, " mm/s", tokens);
+                        }
                         if want("Bridge acceleration") {
                             dirty |= param_drag(ui, "Bridge accel", &mut proc.bridge_accel, 100.0, 200.0..=15_000.0, " mm/s²", tokens);
                         }
@@ -3381,6 +4186,9 @@ impl FerriSlicerApp {
                         if want("XY Jerk") {
                             dirty |= param_drag(ui, "Default XY Jerk", &mut proc.xy_jerk, 0.5, 2.0..=25.0, " mm/s", tokens);
                         }
+                        if want("First layer jerk") {
+                            dirty |= param_drag(ui, "First layer jerk", &mut proc.first_layer_jerk, 0.5, 1.0..=25.0, " mm/s", tokens);
+                        }
                         if want("Outer wall jerk") {
                             dirty |= param_drag(ui, "Outer wall jerk", &mut proc.outer_wall_jerk, 0.5, 1.0..=25.0, " mm/s", tokens);
                         }
@@ -3401,33 +4209,30 @@ impl FerriSlicerApp {
                     // --- SUPPORT ---
                     if filtering || self.process_tab == ProcessTab::Support {
                         if !filtering {
-                            sub_heading(ui, "SUPPORT GENERATION", tokens);
+                            sub_heading(ui, "SUPPORT", tokens);
                         }
                         if want("Enable support") {
-                            dirty |= ui.checkbox(&mut proc.enable_support, "Enable support generation").changed();
+                            dirty |= ui.checkbox(&mut proc.enable_support, "Enable support").changed();
                         }
-                        if want("Support type tree organic normal") {
-                            dirty |= param_enum(ui, "Support type", "suptype_cb", &mut proc.support_type, &SupportType::ALL, |v| v.label(), tokens);
+                        if want("Support type tree organic normal manual auto") {
+                            dirty |= param_enum(ui, "Type", "suptype_cb", &mut proc.support_type, &SupportType::ALL, |v| v.label(), tokens);
                         }
                         if want("Support style grid snug organic slim strong hybrid") {
-                            dirty |= param_enum(ui, "Support style", "supstyle_cb", &mut proc.support_style, &SupportStyle::ALL, |v| v.label(), tokens);
+                            dirty |= param_enum(ui, "Style", "supstyle_cb", &mut proc.support_style, &SupportStyle::ALL, |v| v.label(), tokens);
                         }
-                        if want("Support base pattern rectilinear grid hollow") {
-                            dirty |= param_enum(ui, "Base pattern", "suppat_cb", &mut proc.support_pattern, &SupportPattern::ALL, |v| v.label(), tokens);
+                        if want("Threshold angle overhang") {
+                            dirty |= param_drag(ui, "Threshold angle", &mut proc.overhang_threshold_deg, 1.0, 0.0..=89.0, "°", tokens);
                         }
-                        if want("Support base pattern spacing") {
-                            dirty |= param_drag(ui, "Base pattern spacing", &mut proc.support_base_pattern_spacing, 0.25, 0.8..=8.0, " mm", tokens);
+                        if want("Threshold overlap support") {
+                            dirty |= param_drag(ui, "Threshold overlap", &mut proc.support_threshold_overlap_pct, 2.0, 0.0..=100.0, "%", tokens);
                         }
-                        if want("Overhang threshold angle") {
-                            dirty |= param_drag(ui, "Overhang angle", &mut proc.overhang_threshold_deg, 1.0, 15.0..=75.0, "°", tokens);
-                        }
-                        if want("Support on build plate only") {
+                        if want("On build plate only support") {
                             dirty |= ui.checkbox(&mut proc.support_on_build_plate_only, "On build plate only").changed();
                         }
                         if want("Support critical regions only") {
                             dirty |= ui.checkbox(&mut proc.support_critical_regions_only, "Support critical regions only").changed();
                         }
-                        if want("Remove small overhangs") {
+                        if want("Remove small overhangs ignore") {
                             dirty |= ui.checkbox(&mut proc.remove_small_overhangs, "Remove small overhangs").changed();
                         }
                         if want("Dont support bridges") {
@@ -3436,42 +4241,96 @@ impl FerriSlicerApp {
                         if want("Max bridge length") {
                             dirty |= param_drag(ui, "Max bridge length", &mut proc.max_bridge_length, 0.5, 2.0..=40.0, " mm", tokens);
                         }
-                        if want("Support density") {
-                            dirty |= param_drag(ui, "Support density", &mut proc.support_density, 1.0, 5.0..=50.0, "%", tokens);
+                        if want("Initial layer density raft first layer") {
+                            dirty |= param_drag(ui, "Initial layer density", &mut proc.raft_first_layer_density, 5.0, 20.0..=100.0, "%", tokens);
                         }
-                        if want("Support wall loops") {
-                            dirty |= param_usize(ui, "Support wall loops", &mut proc.support_wall_loops, 1..=3, tokens);
+                        if want("Initial layer expansion raft first layer") {
+                            dirty |= param_drag(ui, "Initial layer expansion", &mut proc.raft_first_layer_expansion, 0.25, 0.0..=10.0, " mm", tokens);
                         }
 
-                        if matches!(proc.support_type, SupportType::TreeAuto | SupportType::TreeOrganic) || filtering {
+                        if !filtering {
+                            sub_heading(ui, "RAFT", tokens);
+                        }
+                        if want("Raft layers") {
+                            dirty |= param_usize(ui, "Raft layers", &mut proc.raft_layers, 0..=10, tokens);
+                        }
+                        if proc.raft_layers > 0 || filtering {
+                            if want("Raft contact Z distance") {
+                                dirty |= param_drag(ui, "Raft contact Z", &mut proc.raft_contact_z, 0.02, 0.0..=0.50, " mm", tokens);
+                            }
+                            if want("Raft expansion") {
+                                dirty |= param_drag(ui, "Raft expansion", &mut proc.raft_expansion, 0.25, 0.0..=12.0, " mm", tokens);
+                            }
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "FILAMENT FOR SUPPORTS", tokens);
+                        }
+                        if want("Support raft base filament extruder") {
+                            dirty |= param_usize(ui, "Support/raft base (0=Def)", &mut proc.support_filament, 0..=4, tokens);
+                        }
+                        if want("Support raft interface filament extruder") {
+                            dirty |= param_usize(ui, "Support/raft iface (0=Def)", &mut proc.support_interface_filament, 0..=4, tokens);
+                        }
+                        if want("Dont use interface filament for body") {
+                            dirty |= ui.checkbox(&mut proc.support_interface_not_for_body, "Keep base off interface fil.").changed();
+                        }
+
+                        if proc.support_type.is_tree() || filtering {
                             if !filtering {
-                                sub_heading(ui, "TREE SUPPORT GEOMETRY", tokens);
+                                sub_heading(ui, "TREE SUPPORT", tokens);
                             }
-                            if want("Tree branch angle") {
-                                dirty |= param_drag(ui, "Branch angle", &mut proc.tree_branch_angle, 1.0, 15.0..=65.0, "°", tokens);
-                            }
-                            if want("Tree branch diameter") {
-                                dirty |= param_drag(ui, "Branch diameter", &mut proc.tree_branch_diameter, 0.5, 2.0..=16.0, " mm", tokens);
-                            }
-                            if want("Tree branch diameter angle") {
-                                dirty |= param_drag(ui, "Branch diam. angle", &mut proc.tree_branch_diameter_angle, 0.5, 0.0..=20.0, "°", tokens);
-                            }
-                            if want("Tree branch distance") {
+                            if want("Tree support branch distance") {
                                 dirty |= param_drag(ui, "Branch distance", &mut proc.tree_branch_distance, 0.5, 1.0..=20.0, " mm", tokens);
                             }
-                            if want("Tree tip diameter") {
+                            if want("Tree support branch diameter") {
+                                dirty |= param_drag(ui, "Branch diameter", &mut proc.tree_branch_diameter, 0.5, 1.5..=16.0, " mm", tokens);
+                            }
+                            if want("Tree support branch angle") {
+                                dirty |= param_drag(ui, "Branch angle", &mut proc.tree_branch_angle, 1.0, 15.0..=65.0, "°", tokens);
+                            }
+                            if want("Tree support branch diameter angle") {
+                                dirty |= param_drag(ui, "Branch diam. angle", &mut proc.tree_branch_diameter_angle, 0.5, 0.0..=20.0, "°", tokens);
+                            }
+                            if want("Tree support branch density top rate") {
+                                dirty |= param_drag(ui, "Branch density", &mut proc.tree_support_top_rate, 5.0, 5.0..=100.0, "%", tokens);
+                            }
+                            if want("Tree support tip diameter") {
                                 dirty |= param_drag(ui, "Tip diameter", &mut proc.tree_tip_diameter, 0.1, 0.4..=5.0, " mm", tokens);
+                            }
+                            if want("Tree support wall loops count") {
+                                dirty |= param_usize(ui, "Tree wall loops (0=Auto)", &mut proc.tree_support_wall_count, 0..=3, tokens);
+                            }
+                            if want("Tree support adaptive layer height") {
+                                dirty |= ui.checkbox(&mut proc.tree_support_adaptive_layer_height, "Adaptive layer height").changed();
                             }
                             if want("Tree support auto brim") {
                                 dirty |= ui.checkbox(&mut proc.tree_support_auto_brim, "Auto tree brim").changed();
                             }
                             if want("Tree support brim width") {
-                                dirty |= param_drag(ui, "Tree brim width", &mut proc.tree_support_brim_width, 0.5, 0.0..=8.0, " mm", tokens);
+                                dirty |= param_drag(ui, "Tree brim width", &mut proc.tree_support_brim_width, 0.5, 0.0..=10.0, " mm", tokens);
                             }
                         }
 
                         if !filtering {
-                            sub_heading(ui, "CLEARANCE & INTERFACE", tokens);
+                            sub_heading(ui, "ADVANCED & INTERFACE", tokens);
+                        }
+                        if want("Support base pattern rectilinear grid honeycomb lightning hollow") {
+                            dirty |= param_enum(ui, "Base pattern", "suppat_cb", &mut proc.support_pattern, &SupportPattern::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Support base pattern spacing") {
+                            dirty |= param_drag(ui, "Base pattern spacing", &mut proc.support_base_pattern_spacing, 0.25, 0.8..=8.0, " mm", tokens);
+                        }
+                        if want("Support density") {
+                            dirty |= param_drag(ui, "Support density", &mut proc.support_density, 1.0, 5.0..=50.0, "%", tokens);
+                        }
+                        if want("Support wall loops") {
+                            dirty |= param_usize(ui, "Support wall loops", &mut proc.support_wall_loops, 0..=3, tokens);
+                        }
+                        if !proc.support_type.is_tree() || filtering {
+                            if want("Normal support expansion") {
+                                dirty |= param_drag(ui, "Normal expansion", &mut proc.support_expansion, 0.25, 0.0..=10.0, " mm", tokens);
+                            }
                         }
                         if want("Support top Z distance") {
                             dirty |= param_drag(ui, "Top Z distance", &mut proc.support_top_z_distance, 0.02, 0.0..=0.60, " mm", tokens);
@@ -3479,17 +4338,50 @@ impl FerriSlicerApp {
                         if want("Support bottom Z distance") {
                             dirty |= param_drag(ui, "Bottom Z distance", &mut proc.support_bottom_z_distance, 0.02, 0.0..=0.60, " mm", tokens);
                         }
-                        if want("Support bottom interface layers") {
+                        if want("Top interface layers") {
+                            dirty |= param_usize(ui, "Top interface layers", &mut proc.support_interface_layers, 0..=6, tokens);
+                        }
+                        if want("Bottom interface layers") {
                             dirty |= param_usize(ui, "Bottom interface layers", &mut proc.support_interface_bottom_layers, 0..=6, tokens);
                         }
-                        if want("Support XY object distance") {
-                            dirty |= param_drag(ui, "XY gap distance", &mut proc.support_xy_distance, 0.02, 0.15..=1.50, " mm", tokens);
+                        if want("Support interface pattern auto rectilinear concentric interlaced grid") {
+                            dirty |= param_enum(ui, "Interface pattern", "supipat_cb", &mut proc.support_interface_pattern, &SupportInterfacePattern::ALL, |v| v.label(), tokens);
                         }
-                        if want("Support interface layers") {
-                            dirty |= param_usize(ui, "Interface layers", &mut proc.support_interface_layers, 0..=6, tokens);
+                        if want("Support interface loop pattern") {
+                            dirty |= ui.checkbox(&mut proc.support_interface_loop_pattern, "Interface loop pattern").changed();
                         }
-                        if want("Support interface spacing") {
-                            dirty |= param_drag(ui, "Interface spacing", &mut proc.support_interface_spacing, 0.05, 0.20..=1.50, " mm", tokens);
+                        if want("Top interface spacing") {
+                            dirty |= param_drag(ui, "Top interface spacing", &mut proc.support_interface_spacing, 0.05, 0.20..=1.50, " mm", tokens);
+                        }
+                        if want("Bottom interface spacing") {
+                            dirty |= param_drag(ui, "Bottom interface spacing", &mut proc.support_bottom_interface_spacing, 0.05, 0.20..=1.50, " mm", tokens);
+                        }
+                        if want("Support object XY distance") {
+                            dirty |= param_drag(ui, "Support/object XY dist.", &mut proc.support_xy_distance, 0.02, 0.15..=1.50, " mm", tokens);
+                        }
+                        if want("Support object first layer gap") {
+                            dirty |= param_drag(ui, "First layer XY gap", &mut proc.support_object_first_layer_gap, 0.02, 0.10..=1.50, " mm", tokens);
+                        }
+                        if want("Independent support layer height") {
+                            dirty |= ui.checkbox(&mut proc.independent_support_layer_height, "Independent support layer H").changed();
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "SUPPORT IRONING", tokens);
+                        }
+                        if want("Enable support ironing") {
+                            dirty |= ui.checkbox(&mut proc.support_ironing, "Enable support ironing").changed();
+                        }
+                        if proc.support_ironing || filtering {
+                            if want("Support ironing pattern") {
+                                dirty |= param_enum(ui, "Ironing pattern", "supiron_cb", &mut proc.support_ironing_pattern, &SupportIroningPattern::ALL, |v| v.label(), tokens);
+                            }
+                            if want("Support ironing flow") {
+                                dirty |= param_drag(ui, "Ironing flow", &mut proc.support_ironing_flow_pct, 1.0, 5.0..=35.0, "%", tokens);
+                            }
+                            if want("Support ironing spacing") {
+                                dirty |= param_drag(ui, "Ironing spacing", &mut proc.support_ironing_spacing, 0.02, 0.06..=0.40, " mm", tokens);
+                            }
                         }
                     }
 
@@ -3558,6 +4450,15 @@ impl FerriSlicerApp {
                             if want("Wipe tower brim width") {
                                 dirty |= param_drag(ui, "Tower brim width", &mut proc.wipe_tower_brim_width, 0.5, 0.0..=10.0, " mm", tokens);
                             }
+                            if want("Wipe tower rotation angle") {
+                                dirty |= param_drag(ui, "Tower rotation", &mut proc.wipe_tower_rotation_angle, 5.0, 0.0..=360.0, "°", tokens);
+                            }
+                            if want("Wipe tower cone angle") {
+                                dirty |= param_drag(ui, "Tower cone angle", &mut proc.wipe_tower_cone_angle, 1.0, 0.0..=45.0, "°", tokens);
+                            }
+                            if want("Wipe tower max purge speed") {
+                                dirty |= param_drag(ui, "Max purge speed", &mut proc.wipe_tower_max_purge_speed, 5.0, 5.0..=150.0, " mm³/s", tokens);
+                            }
                             if want("Wipe tower no sparse layers") {
                                 dirty |= ui.checkbox(&mut proc.wipe_tower_no_sparse_layers, "No sparse layers").changed();
                             }
@@ -3572,11 +4473,35 @@ impl FerriSlicerApp {
                         if want("Support interface filament slot") {
                             dirty |= param_usize(ui, "Interface filament (0=auto)", &mut proc.support_interface_filament, 0..=8, tokens);
                         }
+                        if want("Flush multiplier volume") {
+                            dirty |= param_drag(ui, "Flush multiplier", &mut proc.flush_multiplier, 0.05, 0.0..=3.0, "×", tokens);
+                        }
                         if want("Flush into objects infill") {
                             dirty |= ui.checkbox(&mut proc.flush_into_infill, "Flush into object infill").changed();
                         }
                         if want("Flush into support") {
                             dirty |= ui.checkbox(&mut proc.flush_into_support, "Flush into support").changed();
+                        }
+                        if want("Flush into objects") {
+                            dirty |= ui.checkbox(&mut proc.flush_into_objects, "Flush into objects").changed();
+                        }
+                        if want("Enable filament ramming") {
+                            dirty |= ui.checkbox(&mut proc.enable_filament_ramming, "Enable filament ramming").changed();
+                        }
+
+                        if !filtering {
+                            sub_heading(ui, "INTERLOCKING BEAM", tokens);
+                        }
+                        if want("Interlocking beam multimaterial") {
+                            dirty |= ui.checkbox(&mut proc.interlocking_beam, "Enable interlocking beam").changed();
+                        }
+                        if proc.interlocking_beam || filtering {
+                            if want("Interlocking beam width") {
+                                dirty |= param_drag(ui, "Beam width", &mut proc.interlocking_beam_width, 0.25, 0.8..=8.0, " mm", tokens);
+                            }
+                            if want("Interlocking beam layer count") {
+                                dirty |= param_usize(ui, "Beam layer interval", &mut proc.interlocking_beam_layer_count, 1..=6, tokens);
+                            }
                         }
 
                         if !filtering {
@@ -3600,8 +4525,11 @@ impl FerriSlicerApp {
                         if want("Bed adhesion skirt brim raft") {
                             dirty |= param_enum(ui, "Bed adhesion", "adhesion_cb", &mut proc.adhesion, &AdhesionType::ALL, |v| v.label(), tokens);
                         }
+                        if want("Skirt type combined per object") {
+                            dirty |= param_enum(ui, "Skirt type", "skirttype_cb", &mut proc.skirt_type, &SkirtType::ALL, |v| v.label(), tokens);
+                        }
                         if want("Skirt loops") {
-                            dirty |= param_usize(ui, "Skirt loops", &mut proc.skirt_loops, 0..=8, tokens);
+                            dirty |= param_usize(ui, "Skirt loops", &mut proc.skirt_loops, 0..=12, tokens);
                         }
                         if want("Skirt height layers") {
                             dirty |= param_usize(ui, "Skirt height", &mut proc.skirt_height, 1..=20, tokens);
@@ -3609,8 +4537,14 @@ impl FerriSlicerApp {
                         if want("Skirt distance") {
                             dirty |= param_drag(ui, "Skirt distance", &mut proc.skirt_distance, 0.5, 0.5..=20.0, " mm", tokens);
                         }
+                        if want("Min skirt extrusion length") {
+                            dirty |= param_drag(ui, "Min skirt length", &mut proc.min_skirt_length, 2.0, 0.0..=100.0, " mm", tokens);
+                        }
                         if want("Draft shield wind ABS ASA") {
                             dirty |= param_enum(ui, "Draft shield", "draft_cb", &mut proc.draft_shield, &DraftShieldMode::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Brim type auto outer inner") {
+                            dirty |= param_enum(ui, "Brim type", "brimtype_cb", &mut proc.brim_type, &BrimType::ALL, |v| v.label(), tokens);
                         }
                         if want("Brim width") {
                             dirty |= param_drag(ui, "Brim width", &mut proc.brim_width, 0.5, 1.0..=20.0, " mm", tokens);
@@ -3679,14 +4613,32 @@ impl FerriSlicerApp {
                         if want("Print sequence by layer by object") {
                             dirty |= param_enum(ui, "Print sequence", "seq_cb", &mut proc.print_sequence, &PrintSequence::ALL, |v| v.label(), tokens);
                         }
+                        if want("Slicing mode regular even odd close holes") {
+                            dirty |= param_enum(ui, "Slicing mode", "slicemode_cb", &mut proc.slicing_mode, &SlicingMode::ALL, |v| v.label(), tokens);
+                        }
                         if want("Spiral vase mode") {
                             dirty |= ui.checkbox(&mut proc.spiral_vase_mode, "Spiral vase mode").changed();
                         }
                         if want("Prime tower") {
                             dirty |= ui.checkbox(&mut proc.prime_tower, "Enable prime tower").changed();
                         }
-                        if want("Exclude objects Klipper") {
-                            dirty |= ui.checkbox(&mut proc.exclude_objects, "Label / exclude objects").changed();
+                        if want("Label objects exclude octoprint firmware") {
+                            dirty |= param_enum(ui, "Label objects", "labelobj_cb", &mut proc.label_objects, &LabelObjectsMode::ALL, |v| v.label(), tokens);
+                        }
+                        if want("Verbose G-code comments") {
+                            dirty |= param_toggle(ui, "Verbose G-code", &mut proc.verbose_gcode, tokens);
+                        }
+                        if want("Add line numbers G-code") {
+                            dirty |= param_toggle(ui, "Add line numbers (N1..)", &mut proc.gcode_add_line_number, tokens);
+                        }
+                        if want("Skirt start angle") {
+                            dirty |= param_drag(ui, "Skirt start angle", &mut proc.skirt_start_angle_deg, 5.0, -180.0..=180.0, "°", tokens);
+                        }
+                        if want("Brim outer only") {
+                            dirty |= param_toggle(ui, "Outer brim only", &mut proc.brim_type_outer_only, tokens);
+                        }
+                        if want("Smooth timelapse") {
+                            dirty |= param_toggle(ui, "Smooth timelapse mode", &mut proc.timelapse_type_smooth, tokens);
                         }
                         if want("Fuzzy skin texture") {
                             dirty |= param_enum(ui, "Fuzzy skin", "fuzzy_cb", &mut proc.fuzzy_skin, &FuzzySkinMode::ALL, |v| v.label(), tokens);
@@ -3715,6 +4667,7 @@ impl FerriSlicerApp {
                 });
 
                 if dirty {
+                    self.project_dirty = true;
                     // Propagate active filament color to objects using slot 0
                     let col = self.filaments[self.active_filament].color;
                     let plate = self.current_plate_mut();
@@ -4334,7 +5287,7 @@ impl FerriSlicerApp {
                     };
                     ui.label(
                         RichText::new(if self.device.connected {
-                            "● ONLINE (SIMULATED)"
+                            "ONLINE (SIMULATED)"
                         } else {
                             "○ STANDBY / OFFLINE"
                         })
@@ -5977,7 +6930,7 @@ impl FerriSlicerApp {
                                             } else if p.single_extruder_multi_material {
                                                 (
                                                     "Single-Extruder Filament Changer (AMS / MMU / CFS / ACE)".to_string(),
-                                                    "Multiple filaments share one hotend. Pair with Prime Tower in Process → Others for clean color transitions.",
+                                                    "Multiple filaments share one hotend. Pair with Prime Tower in Process -> Others for clean color transitions.",
                                                 )
                                             } else {
                                                 (
@@ -6000,7 +6953,7 @@ impl FerriSlicerApp {
                                                     });
                                                     ui.add_space(10.0);
                                                     let jump_btn = egui::Button::new(
-                                                        RichText::new("Edit Tool-change G-code →")
+                                                        RichText::new("Edit Tool-change G-code ->")
                                                             .size(12.0)
                                                             .color(tokens.accent_text),
                                                     )
@@ -6031,7 +6984,7 @@ impl FerriSlicerApp {
                                                 for (idx, (lbl, _desc, has_code)) in hooks.iter().enumerate() {
                                                     let sel = active_hook == idx;
                                                     let display = if *has_code {
-                                                        format!("● {lbl}")
+                                                        format!("* {lbl}")
                                                     } else {
                                                         (*lbl).to_string()
                                                     };
@@ -6943,7 +7896,7 @@ impl FerriSlicerApp {
                                                         for (idx, (lbl, _desc, has_code)) in hooks.iter().enumerate() {
                                                             let sel = active_hook == idx;
                                                             let display = if *has_code {
-                                                                format!("● {lbl}")
+                                                                format!("* {lbl}")
                                                             } else {
                                                                 (*lbl).to_string()
                                                             };
@@ -7153,6 +8106,113 @@ impl FerriSlicerApp {
         if close_now || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.filament_copy_name = None;
             self.filament_settings_open = false;
+        }
+    }
+
+    /// Confirmation modal shown when opening a new `.3mf` project while current project has unsaved changes.
+    fn draw_unsaved_project_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(target_path) = self.pending_open_project.clone() else {
+            return;
+        };
+        let target_name = target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project.3mf")
+            .to_string();
+
+        let mut action: Option<&'static str> = None;
+        egui::Window::new("Unsaved Project Changes")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(460.0, 178.0))
+            .frame(
+                Frame::new()
+                    .fill(tokens.bg_panel)
+                    .stroke(Stroke::new(1.2_f32, tokens.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        paint_inline_icon(ui, 16.0, Icon::Layers, tokens.accent);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Unsaved changes in current project")
+                                .size(15.0)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Opening '{target_name}' will start a new project and replace the current build plate. Do you want to save your current project first?"
+                        ))
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                    );
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let save_btn = egui::Button::new(
+                            RichText::new("Save & Open")
+                                .size(12.5)
+                                .strong()
+                                .color(tokens.accent_text),
+                        )
+                        .fill(tokens.accent)
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized(vec2(112.0, 30.0), save_btn).clicked() {
+                            action = Some("save");
+                        }
+                        ui.add_space(6.0);
+                        let discard_btn = egui::Button::new(
+                            RichText::new("Discard & Open")
+                                .size(12.5)
+                                .color(tokens.danger),
+                        )
+                        .fill(tokens.bg_card)
+                        .stroke(Stroke::new(1.0_f32, tokens.danger))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized(vec2(118.0, 30.0), discard_btn).clicked() {
+                            action = Some("discard");
+                        }
+                        ui.add_space(6.0);
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel")
+                                .size(12.5)
+                                .color(tokens.text_secondary),
+                        )
+                        .fill(tokens.bg_card)
+                        .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized(vec2(78.0, 30.0), cancel_btn).clicked() {
+                            action = Some("cancel");
+                        }
+                    });
+                });
+            });
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            action = Some("cancel");
+        }
+        match action {
+            Some("save") => {
+                if self.save_project_dialog(false) {
+                    self.pending_open_project = None;
+                    self.open_project_3mf_now(&target_path);
+                }
+            }
+            Some("discard") => {
+                self.pending_open_project = None;
+                self.open_project_3mf_now(&target_path);
+            }
+            Some("cancel") => {
+                self.pending_open_project = None;
+            }
+            _ => {}
         }
     }
 
@@ -7680,7 +8740,16 @@ impl FerriSlicerApp {
             self.status_message = "Cleared recent file history".to_string();
         }
         if let Some(path) = open_recent {
-            self.load_path_into_plate(&path);
+            let is_3mf = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+            if is_3mf {
+                self.request_open_project_3mf(path);
+            } else {
+                self.load_path_into_plate(&path);
+                self.project_dirty = true;
+            }
         }
         if let Some(sample_id) = load_sample {
             self.load_starter_sample(sample_id, false);
@@ -8583,14 +9652,29 @@ fn icon_only_button(ui: &mut Ui, icon: Icon, tooltip: &str, tokens: &ThemeTokens
 }
 
 fn sub_heading(ui: &mut Ui, text: &str, tokens: &ThemeTokens) {
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(text)
-            .size(11.0)
-            .strong()
-            .monospace()
-            .color(tokens.accent),
-    );
+    ui.add_space(10.0);
+    Frame::new()
+        .fill(tokens.bg_app)
+        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(3.0, 13.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(text)
+                        .size(11.5)
+                        .strong()
+                        .monospace()
+                        .color(tokens.accent),
+                );
+            });
+        });
+    ui.add_space(5.0);
 }
 
 fn param_enum<T: Copy + PartialEq>(
@@ -8604,20 +9688,25 @@ fn param_enum<T: Copy + PartialEq>(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(tokens.text_secondary));
+        ui.set_min_height(27.0);
+        ui.label(RichText::new(label).size(13.2).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             egui::ComboBox::from_id_salt(id)
-                .width(114.0)
-                .selected_text(to_label(*value))
+                .width(124.0)
+                .selected_text(RichText::new(to_label(*value)).size(12.8))
                 .show_ui(ui, |ui| {
                     for &v in variants {
-                        if ui.selectable_value(value, v, to_label(v)).changed() {
+                        if ui
+                            .selectable_value(value, v, RichText::new(to_label(v)).size(12.8))
+                            .changed()
+                        {
                             changed = true;
                         }
                     }
                 });
         });
     });
+    ui.add_space(2.0);
     changed
 }
 
@@ -8632,10 +9721,12 @@ fn param_drag(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(tokens.text_secondary));
+        ui.set_min_height(27.0);
+        ui.label(RichText::new(label).size(13.2).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui
-                .add(
+                .add_sized(
+                    vec2(102.0, 24.0),
                     egui::DragValue::new(value)
                         .speed(speed)
                         .range(range)
@@ -8644,6 +9735,7 @@ fn param_drag(
                 .changed();
         });
     });
+    ui.add_space(2.0);
     changed
 }
 
@@ -8656,11 +9748,30 @@ fn param_usize(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(tokens.text_secondary));
+        ui.set_min_height(27.0);
+        ui.label(RichText::new(label).size(13.2).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            changed = ui.add(egui::DragValue::new(value).range(range)).changed();
+            changed = ui
+                .add_sized(vec2(102.0, 24.0), egui::DragValue::new(value).range(range))
+                .changed();
         });
     });
+    ui.add_space(2.0);
+    changed
+}
+
+fn param_toggle(ui: &mut Ui, label: &str, value: &mut bool, tokens: &ThemeTokens) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(26.0);
+        changed = ui
+            .checkbox(
+                value,
+                RichText::new(label).size(13.2).color(tokens.text_primary),
+            )
+            .changed();
+    });
+    ui.add_space(2.0);
     changed
 }
 

@@ -89,7 +89,7 @@ impl SupportPlan {
             .filter(|t| t.is_overhang(process.overhang_threshold_deg))
             .collect();
 
-        if overhang_tris.is_empty() || !process.enable_support {
+        if overhang_tris.is_empty() || !process.enable_support || process.support_type.is_manual() {
             return Self {
                 cell_size: 1.6,
                 cells: Vec::new(),
@@ -161,7 +161,10 @@ impl SupportPlan {
 
         // 2. Find highest upward-facing model surface underneath each overhang cell
         //    so supports respect `support_on_build_plate_only` & `support_bottom_z_distance`.
+        //    Use exact barycentric point-in-triangle testing and interpolated Z so vertical
+        //    walls / window frames never leak their high Z into adjacent empty air cells.
         let mut floor_z = vec![0.0_f32; nx * ny];
+        let mut upward_tris: Vec<(f32, f32, f32, f32, &Triangle)> = Vec::new();
         for t in tris {
             if t.normal.z < 0.25 {
                 continue;
@@ -174,23 +177,76 @@ impl SupportPlan {
             let tx1 = t.v0.x.max(t.v1.x).max(t.v2.x);
             let ty0 = t.v0.y.min(t.v1.y).min(t.v2.y);
             let ty1 = t.v0.y.max(t.v1.y).max(t.v2.y);
+            upward_tris.push((tx0, tx1, ty0, ty1, t));
+
+            let v0x = t.v0.x;
+            let v0y = t.v0.y;
+            let v1x = t.v1.x;
+            let v1y = t.v1.y;
+            let v2x = t.v2.x;
+            let v2y = t.v2.y;
+            let denom = (v1y - v2y) * (v0x - v2x) + (v2x - v1x) * (v0y - v2y);
+            if denom.abs() <= 1e-6 {
+                continue;
+            }
+
             let gx0 = (((tx0 - min_x) / cell_size).floor() as isize).clamp(0, nx as isize - 1) as usize;
             let gx1 = (((tx1 - min_x) / cell_size).ceil() as isize).clamp(0, nx as isize - 1) as usize;
             let gy0 = (((ty0 - min_y) / cell_size).floor() as isize).clamp(0, ny as isize - 1) as usize;
             let gy1 = (((ty1 - min_y) / cell_size).ceil() as isize).clamp(0, ny as isize - 1) as usize;
 
             for gy in gy0..=gy1 {
+                let cy = min_y + (gy as f32 + 0.5) * cell_size;
                 for gx in gx0..=gx1 {
                     let idx = gy * nx + gx;
-                    if oh_z[idx].is_finite()
-                        && tz_max < oh_z[idx] - lh * 1.5
-                        && tz_max > floor_z[idx]
-                    {
-                        floor_z[idx] = tz_max;
+                    if !oh_z[idx].is_finite() {
+                        continue;
+                    }
+                    let cx = min_x + (gx as f32 + 0.5) * cell_size;
+                    let a = ((v1y - v2y) * (cx - v2x) + (v2x - v1x) * (cy - v2y)) / denom;
+                    let b = ((v2y - v0y) * (cx - v2x) + (v0x - v2x) * (cy - v2y)) / denom;
+                    let c = 1.0 - a - b;
+                    if a < -0.02 || b < -0.02 || c < -0.02 {
+                        continue;
+                    }
+                    let zh = a * t.v0.z + b * t.v1.z + c * t.v2.z;
+                    if zh > lh && zh < oh_z[idx] - lh * 1.5 && zh > floor_z[idx] {
+                        floor_z[idx] = zh;
                     }
                 }
             }
         }
+
+        // Helper: exact downward raycast against upward-facing model triangles at (x, y)
+        // below `max_z`, returning the highest solid surface Z (or 0.0 for the build plate).
+        let surface_z_below = |x: f32, y: f32, max_z: f32| -> f32 {
+            let mut best = 0.0_f32;
+            for &(tx0, tx1, ty0, ty1, t) in &upward_tris {
+                if x < tx0 - 0.05 || x > tx1 + 0.05 || y < ty0 - 0.05 || y > ty1 + 0.05 {
+                    continue;
+                }
+                let v0x = t.v0.x;
+                let v0y = t.v0.y;
+                let v1x = t.v1.x;
+                let v1y = t.v1.y;
+                let v2x = t.v2.x;
+                let v2y = t.v2.y;
+                let denom = (v1y - v2y) * (v0x - v2x) + (v2x - v1x) * (v0y - v2y);
+                if denom.abs() <= 1e-6 {
+                    continue;
+                }
+                let a = ((v1y - v2y) * (x - v2x) + (v2x - v1x) * (y - v2y)) / denom;
+                let b = ((v2y - v0y) * (x - v2x) + (v0x - v2x) * (y - v2y)) / denom;
+                let c = 1.0 - a - b;
+                if a >= -0.02 && b >= -0.02 && c >= -0.02 {
+                    let zh = a * t.v0.z + b * t.v1.z + c * t.v2.z;
+                    if zh > lh && zh < max_z - lh * 1.0 && zh > best {
+                        best = zh;
+                    }
+                }
+            }
+            best
+        };
 
         // Helper: query model occupancy at (x, y, z) using layer contours if available.
         let contours_at = |query_z: f32| -> Option<&[Vec<Pt2>]> {
@@ -358,9 +414,56 @@ impl SupportPlan {
             }
         }
 
+        // 4b. Normal support horizontal expansion (`support_expansion` in mm).
+        if !process.support_type.is_tree() && process.support_expansion > 0.05 {
+            let expand_steps = ((process.support_expansion / cell_size).ceil() as usize).clamp(1, 6);
+            for _ in 0..expand_steps {
+                let prev_oh = oh_z.clone();
+                let prev_fl = floor_z.clone();
+                for gy in 0..ny {
+                    for gx in 0..nx {
+                        let idx = gy * nx + gx;
+                        if prev_oh[idx].is_finite() {
+                            continue;
+                        }
+                        let mut best_oh = f32::INFINITY;
+                        let mut best_fl = 0.0_f32;
+                        for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                            let nx_i = gx as isize + dx;
+                            let ny_i = gy as isize + dy;
+                            if nx_i >= 0 && nx_i < nx as isize && ny_i >= 0 && ny_i < ny as isize {
+                                let nidx = ny_i as usize * nx + nx_i as usize;
+                                if prev_oh[nidx] < best_oh {
+                                    best_oh = prev_oh[nidx];
+                                    best_fl = prev_fl[nidx];
+                                }
+                            }
+                        }
+                        if best_oh.is_finite() {
+                            oh_z[idx] = best_oh;
+                            floor_z[idx] = best_fl;
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. Build filtered SupportCell list.
-        let top_gap = process.support_top_z_distance.max(lh * 0.5);
-        let bot_gap = process.support_bottom_z_distance.max(0.0);
+        //    When `independent_support_layer_height` is false, OrcaSlicer rounds top/bottom Z
+        //    distances to exact multiples of the layer height. A value of 0.0 is preserved for
+        //    soluble support interfaces (direct contact).
+        let snap_gap = |g: f32| -> f32 {
+            let g = g.max(0.0);
+            if g <= 1e-4 {
+                0.0
+            } else if process.independent_support_layer_height {
+                g
+            } else {
+                ((g / lh).round().max(1.0)) * lh
+            }
+        };
+        let top_gap = snap_gap(process.support_top_z_distance);
+        let bot_gap = snap_gap(process.support_bottom_z_distance);
         let iface_h = (process.support_interface_layers as f32) * lh;
         let bot_iface_h = (process.support_interface_bottom_layers as f32) * lh;
         let mut cells = Vec::new();
@@ -376,7 +479,7 @@ impl SupportPlan {
                 let lands_on_model = floor_z[idx] > lh * 1.5;
                 if process.support_on_build_plate_only
                     && lands_on_model
-                    && process.support_type == SupportType::NormalAuto
+                    && !process.support_type.is_tree()
                 {
                     continue;
                 }
@@ -408,11 +511,7 @@ impl SupportPlan {
 
         // 6. For Tree (Auto) / Tree (Organic), cluster overhang cells into collision-avoiding branches.
         let mut branches = Vec::new();
-        if matches!(
-            process.support_type,
-            SupportType::TreeAuto | SupportType::TreeOrganic
-        ) && !cells.is_empty()
-        {
+        if process.support_type.is_tree() && !cells.is_empty() {
             let (style_diam_mult, style_cluster_mult, is_organic_style) = match process.support_style {
                 SupportStyle::TreeSlim => (0.75_f32, 0.80_f32, true),
                 SupportStyle::TreeStrong => (1.30_f32, 1.20_f32, false),
@@ -420,10 +519,14 @@ impl SupportPlan {
                 SupportStyle::TreeHybrid => (1.10_f32, 1.05_f32, false),
                 _ => (1.0_f32, 1.0_f32, process.support_type == SupportType::TreeOrganic),
             };
+            let top_rate_scale = (30.0 / process.tree_support_top_rate.clamp(5.0, 100.0))
+                .sqrt()
+                .clamp(0.45, 2.0);
             let cluster_r = (process.tree_branch_distance.clamp(1.0, 20.0)
                 * 1.4
-                * style_cluster_mult)
-                .clamp(3.0, 18.0);
+                * style_cluster_mult
+                * top_rate_scale)
+                .clamp(2.2, 20.0);
             let mut visited = vec![false; cells.len()];
             let base_r_cfg =
                 (process.tree_branch_diameter * 0.5 * style_diam_mult).clamp(1.0, 8.0);
@@ -447,7 +550,6 @@ impl SupportPlan {
                 let mut sum_x = seed.x;
                 let mut sum_y = seed.y;
                 let mut min_top = seed.top_z;
-                let mut max_bot = seed.bot_z;
                 let mut count = 1usize;
 
                 for j in (i + 1)..cells.len() {
@@ -462,18 +564,21 @@ impl SupportPlan {
                         sum_x += cells[j].x;
                         sum_y += cells[j].y;
                         min_top = min_top.min(cells[j].top_z);
-                        max_bot = max_bot.max(cells[j].bot_z);
                         count += 1;
                     }
                 }
 
                 let tip_x = sum_x / count as f32;
                 let tip_y = sum_y / count as f32;
-                let bot_z = if process.support_on_build_plate_only {
+                let est_bot_z = if process.support_on_build_plate_only {
                     0.0
                 } else {
-                    max_bot
+                    let s = surface_z_below(tip_x, tip_y, min_top);
+                    if s > lh * 1.5 { s + bot_gap } else { 0.0 }
                 };
+                if min_top - est_bot_z < lh * 1.5 {
+                    continue;
+                }
 
                 let raw_tip_r = tip_r + (count as f32).sqrt() * 0.35;
                 // Decompiled from orca-slicer 0x2dab220 (TreeSupport::calc_branch_radius)
@@ -487,12 +592,16 @@ impl SupportPlan {
                     tip_r,
                     1,
                 );
-                let height_grown_r = cluster_tip_r + (min_top - bot_z).max(0.0) * diam_angle_tan;
+                let height_grown_r =
+                    cluster_tip_r + (min_top - est_bot_z).max(0.0) * diam_angle_tan;
                 let final_base_r = base_r_cfg
                     .max(cluster_tip_r)
                     .max(height_grown_r.min(base_r_cfg * 1.6));
 
-                // Route branch top-down from `min_top` to `bot_z`, dodging model contours!
+                // Route branch top-down from `min_top` toward `0.0`, dodging model contours
+                // and (when `support_on_build_plate_only == false`) landing cleanly on the first
+                // real upward-facing model surface directly underneath `(cur_x, cur_y)` — never
+                // terminating in mid-air.
                 let out_dx = tip_x - model_cx;
                 let out_dy = tip_y - model_cy;
                 let out_len = (out_dx * out_dx + out_dy * out_dy).sqrt();
@@ -503,19 +612,34 @@ impl SupportPlan {
                 };
 
                 let step_z = 2.0_f32;
-                let n_steps = (((min_top - bot_z) / step_z).ceil() as usize).clamp(2, 160);
+                let n_steps = ((min_top / step_z).ceil() as usize).clamp(2, 160);
                 let mut waypoints_desc: Vec<(f32, f32, f32)> = Vec::with_capacity(n_steps + 1);
                 let mut cur_x = tip_x;
                 let mut cur_y = tip_y;
+                let mut prev_z = min_top;
                 waypoints_desc.push((cur_x, cur_y, min_top));
 
+                let mut actual_bot_z = 0.0_f32;
                 let mut blocked_plate_only = false;
                 for s in 1..=n_steps {
                     let frac = s as f32 / n_steps as f32;
-                    let z_here = min_top - (min_top - bot_z) * frac;
-                    let dz = (min_top - bot_z) / n_steps as f32;
+                    let z_here = (min_top * (1.0 - frac)).max(0.0);
+                    let dz = min_top / n_steps as f32;
                     let max_shift = dz * max_angle_tan;
                     let r_here = cluster_tip_r + (final_base_r - cluster_tip_r) * frac;
+
+                    // When allowed to rest on model geometry, check BEFORE horizontal collision
+                    // dodging whether we are crossing an upward-facing surface directly below
+                    // `(cur_x, cur_y)`. If so, land cleanly on that surface and stop descending.
+                    if !process.support_on_build_plate_only {
+                        let surf_z = surface_z_below(cur_x, cur_y, prev_z);
+                        if surf_z > lh * 1.5 && z_here <= surf_z + bot_gap {
+                            let land_z = (surf_z + bot_gap).min(prev_z);
+                            waypoints_desc.push((cur_x, cur_y, land_z));
+                            actual_bot_z = land_z;
+                            break;
+                        }
+                    }
 
                     if let Some(layer_c) = contours_at(z_here) {
                         let check_r = r_here + xy_clear;
@@ -546,7 +670,7 @@ impl SupportPlan {
                             if !moved {
                                 cur_x += ux * max_shift;
                                 cur_y += uy * max_shift;
-                                if z_here <= bot_z + step_z && collides(cur_x, cur_y) {
+                                if z_here <= step_z && collides(cur_x, cur_y) {
                                     blocked_plate_only = true;
                                 }
                             }
@@ -564,13 +688,30 @@ impl SupportPlan {
                         cur_y += uy * (max_shift * 0.25).min(0.8);
                     }
 
+                    // Re-check surface after horizontal dodging so a branch that stepped onto
+                    // a model ledge lands cleanly instead of piercing into it.
+                    if !process.support_on_build_plate_only {
+                        let surf_z = surface_z_below(cur_x, cur_y, prev_z);
+                        if surf_z > lh * 1.5 && z_here <= surf_z + bot_gap {
+                            let land_z = (surf_z + bot_gap).min(prev_z);
+                            waypoints_desc.push((cur_x, cur_y, land_z));
+                            actual_bot_z = land_z;
+                            break;
+                        }
+                    }
+
                     waypoints_desc.push((cur_x, cur_y, z_here));
+                    prev_z = z_here;
                 }
 
                 if process.support_on_build_plate_only && blocked_plate_only {
                     continue;
                 }
+                if min_top - actual_bot_z < lh * 1.5 {
+                    continue;
+                }
 
+                let bot_z = actual_bot_z;
                 waypoints_desc.reverse();
                 let (base_x, base_y, _) = waypoints_desc[0];
                 let bot_interface_z = if bot_z > lh * 1.5 && bot_iface_h > 0.0 {
@@ -627,5 +768,71 @@ pub fn tree_calc_branch_radius(
         clamped.max(tip_r)
     } else {
         clamped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::make_benchmark_boat;
+    use crate::profiles::ProcessProfile;
+
+    #[test]
+    fn tree_branches_never_float_when_build_plate_only_disabled() {
+        let boat = make_benchmark_boat();
+        let tris = &boat.triangles;
+        let bounds = &boat.bounds;
+
+        let mut process = ProcessProfile::presets()[2].clone(); // 0.20mm Standard
+        process.enable_support = true;
+        process.support_type = SupportType::TreeAuto;
+        process.support_on_build_plate_only = false;
+
+        let plan = SupportPlan::build(tris, bounds, &process, process.layer_height);
+        assert!(
+            !plan.branches.is_empty(),
+            "benchmark boat should generate at least one tree support branch"
+        );
+
+        let bot_gap = process.support_bottom_z_distance.max(0.0);
+        for b in &plan.branches {
+            if b.bot_z <= 0.01 {
+                continue; // cleanly grounded on build plate
+            }
+            // Must sit directly above an actual upward-facing model triangle at (base_x, base_y)
+            let mut best_surface_z = 0.0_f32;
+            for t in tris {
+                if t.normal.z < 0.25 {
+                    continue;
+                }
+                let denom = (t.v1.y - t.v2.y) * (t.v0.x - t.v2.x)
+                    + (t.v2.x - t.v1.x) * (t.v0.y - t.v2.y);
+                if denom.abs() <= 1e-6 {
+                    continue;
+                }
+                let a = ((t.v1.y - t.v2.y) * (b.base_x - t.v2.x)
+                    + (t.v2.x - t.v1.x) * (b.base_y - t.v2.y))
+                    / denom;
+                let bb = ((t.v2.y - t.v0.y) * (b.base_x - t.v2.x)
+                    + (t.v0.x - t.v2.x) * (b.base_y - t.v2.y))
+                    / denom;
+                let c = 1.0 - a - bb;
+                if a >= -0.02 && bb >= -0.02 && c >= -0.02 {
+                    let zh = a * t.v0.z + bb * t.v1.z + c * t.v2.z;
+                    if zh < b.bot_z + 0.05 && zh > best_surface_z {
+                        best_surface_z = zh;
+                    }
+                }
+            }
+            assert!(
+                best_surface_z > 0.0 && (b.bot_z - (best_surface_z + bot_gap)).abs() < 0.35,
+                "floating tree branch detected at ({:.2}, {:.2}): bot_z={:.2}, surface_below={:.2}, bot_gap={:.2}",
+                b.base_x,
+                b.base_y,
+                b.bot_z,
+                best_surface_z,
+                bot_gap
+            );
+        }
     }
 }
