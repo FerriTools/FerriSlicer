@@ -19,12 +19,13 @@ use crate::mesh::{
     save_project_3mf, Bounds, SceneObject, Transform, Vec3,
 };
 use crate::profiles::{
-    AdhesionType, BedShape, BrimType, CalibrationHook, CounterboreBridging, DraftShieldMode,
-    ExtruderType, FilamentProfile, FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, InfillPattern,
-    IroningPattern, IroningType, Kinematics, LabelObjectsMode, NozzleType, PrintSequence,
-    PrinterProfile, ProcessProfile, ScarfSeamMode, SeamPosition, SkirtType, SlicingMode,
-    SupportInterfacePattern, SupportIroningPattern, SupportPattern, SupportStyle, SupportType,
-    SurfacePattern, ThumbnailFormat, WallGenerator, WallOrder, ZHopType,
+    apply_staged_imports, recompute_staged_diffs, stage_external_config_file, AdhesionType,
+    BedShape, BrimType, CalibrationHook, CounterboreBridging, DraftShieldMode, ExtruderType,
+    FilamentProfile, FuzzySkinMode, FuzzySkinNoise, GcodeFlavor, ImportKind, ImportTargetMode,
+    InfillPattern, IroningPattern, IroningType, Kinematics, LabelObjectsMode, NozzleType,
+    PrintSequence, PrinterProfile, ProcessProfile, ScarfSeamMode, SeamPosition, SkirtType,
+    SlicingMode, StagedImportItem, SupportInterfacePattern, SupportIroningPattern, SupportPattern,
+    SupportStyle, SupportType, SurfacePattern, ThumbnailFormat, WallGenerator, WallOrder, ZHopType,
 };
 use crate::slicer::{
     generate_full_gcode_with_thumbnails, generate_gcode_snippet, slice_plate,
@@ -97,6 +98,7 @@ impl ProcessTab {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DbModalKind {
     Printers,
@@ -348,14 +350,72 @@ fn recent_store_path() -> Option<PathBuf> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppSettingsTab {
+    General,
+    Printers,
+    Materials,
+    Import,
+    Help,
+    About,
+}
+
+impl AppSettingsTab {
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Printers,
+        Self::Materials,
+        Self::Import,
+        Self::Help,
+        Self::About,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General & Appearance",
+            Self::Printers => "Printers Database",
+            Self::Materials => "Materials Database",
+            Self::Import => "Import & Presets",
+            Self::Help => "Shortcuts & Help",
+            Self::About => "About FerriSlicer",
+        }
+    }
+}
+
 /// Persistent user preferences saved in `~/.config/ferrislicer/prefs.tsv`:
-/// last used printer & material plus favorite printers and materials.
-#[derive(Debug, Clone, Default)]
+/// last used printer & material, favorites, theme, window startup & viewport defaults.
+#[derive(Debug, Clone)]
 struct AppPrefs {
     last_printer: Option<String>,
     last_filament: Option<String>,
     favorite_printers: HashSet<String>,
     favorite_filaments: HashSet<String>,
+    start_maximized: bool,
+    show_start_on_launch: bool,
+    ui_theme: Option<UiTheme>,
+    viewport_theme: Option<crate::theme::ViewportTheme>,
+    show_grid: bool,
+    show_rulers: bool,
+    show_overhangs: bool,
+    show_build_cage: bool,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self {
+            last_printer: None,
+            last_filament: None,
+            favorite_printers: HashSet::new(),
+            favorite_filaments: HashSet::new(),
+            start_maximized: false,
+            show_start_on_launch: true,
+            ui_theme: None,
+            viewport_theme: None,
+            show_grid: true,
+            show_rulers: true,
+            show_overhangs: true,
+            show_build_cage: false,
+        }
+    }
 }
 
 fn profile_key(vendor: &str, name: &str) -> String {
@@ -391,6 +451,53 @@ fn parse_prefs_str(text: &str) -> AppPrefs {
             "fav_filament" => {
                 prefs.favorite_filaments.insert(v.to_string());
             }
+            "start_maximized" => {
+                if let Ok(b) = v.parse() {
+                    prefs.start_maximized = b;
+                }
+            }
+            "show_start_on_launch" => {
+                if let Ok(b) = v.parse() {
+                    prefs.show_start_on_launch = b;
+                }
+            }
+            "ui_theme" => {
+                prefs.ui_theme = match v {
+                    "ForgeDark" => Some(UiTheme::ForgeDark),
+                    "SolidDark" => Some(UiTheme::SolidDark),
+                    "SolidLight" => Some(UiTheme::SolidLight),
+                    _ => None,
+                };
+            }
+            "viewport_theme" => {
+                prefs.viewport_theme = match v {
+                    "FollowUi" => Some(crate::theme::ViewportTheme::FollowUi),
+                    "StudioDark" => Some(crate::theme::ViewportTheme::StudioDark),
+                    "DraftingLight" => Some(crate::theme::ViewportTheme::DraftingLight),
+                    "BlueprintSlate" => Some(crate::theme::ViewportTheme::BlueprintSlate),
+                    _ => None,
+                };
+            }
+            "show_grid" => {
+                if let Ok(b) = v.parse() {
+                    prefs.show_grid = b;
+                }
+            }
+            "show_rulers" => {
+                if let Ok(b) = v.parse() {
+                    prefs.show_rulers = b;
+                }
+            }
+            "show_overhangs" => {
+                if let Ok(b) = v.parse() {
+                    prefs.show_overhangs = b;
+                }
+            }
+            "show_build_cage" => {
+                if let Ok(b) = v.parse() {
+                    prefs.show_build_cage = b;
+                }
+            }
             _ => {}
         }
     }
@@ -409,6 +516,21 @@ fn serialize_prefs_str(prefs: &AppPrefs) -> String {
         out.push_str(f);
         out.push('\n');
     }
+    out.push_str(&format!("start_maximized\t{}\n", prefs.start_maximized));
+    out.push_str(&format!(
+        "show_start_on_launch\t{}\n",
+        prefs.show_start_on_launch
+    ));
+    if let Some(t) = prefs.ui_theme {
+        out.push_str(&format!("ui_theme\t{t:?}\n"));
+    }
+    if let Some(vt) = prefs.viewport_theme {
+        out.push_str(&format!("viewport_theme\t{vt:?}\n"));
+    }
+    out.push_str(&format!("show_grid\t{}\n", prefs.show_grid));
+    out.push_str(&format!("show_rulers\t{}\n", prefs.show_rulers));
+    out.push_str(&format!("show_overhangs\t{}\n", prefs.show_overhangs));
+    out.push_str(&format!("show_build_cage\t{}\n", prefs.show_build_cage));
     let mut fav_p: Vec<&String> = prefs.favorite_printers.iter().collect();
     fav_p.sort();
     for p in fav_p {
@@ -553,6 +675,16 @@ pub struct FerriSlicerApp {
     sample_thumbs: Vec<egui::TextureHandle>,
     sample_thumbs_dark: Option<bool>,
     about_open: bool,
+    app_settings_open: bool,
+    app_settings_tab: AppSettingsTab,
+    import_review_open: bool,
+    import_review_file: String,
+    import_review_items: Vec<StagedImportItem>,
+    import_review_selected_idx: usize,
+    import_review_filter: String,
+    start_maximized: bool,
+    show_start_on_launch: bool,
+    applied_initial_maximize: bool,
 
     // Theme & layout panels
     ui_theme: UiTheme,
@@ -566,10 +698,14 @@ pub struct FerriSlicerApp {
 
     // 3-pillar presets (OrcaSlicer V2.4.2 architecture) + persisted favorites
     printers: Vec<PrinterProfile>,
+    factory_printers: Vec<PrinterProfile>,
     active_printer: usize,
+    db_selected_printer: usize,
     favorite_printers: HashSet<String>,
     filaments: Vec<FilamentProfile>,
+    factory_filaments: Vec<FilamentProfile>,
     active_filament: usize,
+    db_selected_filament: usize,
     favorite_filaments: HashSet<String>,
     processes: Vec<ProcessProfile>,
     active_process: usize,
@@ -674,11 +810,19 @@ impl FerriSlicerApp {
             .unwrap_or(0);
         let favorite_printers = prefs.favorite_printers;
         let favorite_filaments = prefs.favorite_filaments;
+        let start_maximized = prefs.start_maximized;
+        let show_start_on_launch = prefs.show_start_on_launch;
+        let saved_ui_theme = prefs.ui_theme;
+        let saved_vp_theme = prefs.viewport_theme;
         let active_process = 2; // 0.20mm Standard
 
         // Start with a clean EMPTY build plate (no auto-loaded example model!)
         let mut plate1 = PlateDocument::new_empty("Plate 1".to_string());
-        let mut show_start_screen = config.start_on_home;
+        let mut show_start_screen = if config.screenshot_path.is_some() {
+            config.start_on_home
+        } else {
+            config.start_on_home && show_start_on_launch
+        };
         let mut recent_files = if config.screenshot_path.is_some() {
             Vec::new()
         } else {
@@ -752,6 +896,21 @@ impl FerriSlicerApp {
 
         let initial_sample = config.initial_sample.clone();
 
+        if config.screenshot_path.is_none() {
+            if let Some(vt) = saved_vp_theme {
+                vp.viewport_theme = vt;
+            }
+            vp.show_grid = prefs.show_grid;
+            vp.show_rulers = prefs.show_rulers;
+            vp.show_overhangs = prefs.show_overhangs;
+            vp.show_build_cage = prefs.show_build_cage;
+        }
+        let initial_ui_theme = if config.screenshot_path.is_some() {
+            config.initial_theme
+        } else {
+            saved_ui_theme.unwrap_or(config.initial_theme)
+        };
+
         let mut app = Self {
             plates: vec![plate1],
             active_plate: 0,
@@ -761,7 +920,17 @@ impl FerriSlicerApp {
             sample_thumbs: Vec::new(),
             sample_thumbs_dark: None,
             about_open: false,
-            ui_theme: config.initial_theme,
+            app_settings_open: false,
+            app_settings_tab: AppSettingsTab::General,
+            import_review_open: false,
+            import_review_file: String::new(),
+            import_review_items: Vec::new(),
+            import_review_selected_idx: 0,
+            import_review_filter: String::new(),
+            start_maximized,
+            show_start_on_launch,
+            applied_initial_maximize: false,
+            ui_theme: initial_ui_theme,
             left_panel_open: true,
             right_panel_open: true,
             profiles_expanded: true,
@@ -770,10 +939,14 @@ impl FerriSlicerApp {
             browser_expanded: true,
             process_tab: ProcessTab::Quality,
             printers,
+            factory_printers: PrinterProfile::presets(),
             active_printer,
+            db_selected_printer: active_printer,
             favorite_printers,
             filaments,
+            factory_filaments: FilamentProfile::presets(),
             active_filament,
+            db_selected_filament: active_filament,
             favorite_filaments,
             processes,
             active_process,
@@ -989,6 +1162,14 @@ impl FerriSlicerApp {
             last_filament,
             favorite_printers: self.favorite_printers.clone(),
             favorite_filaments: self.favorite_filaments.clone(),
+            start_maximized: self.start_maximized,
+            show_start_on_launch: self.show_start_on_launch,
+            ui_theme: Some(self.ui_theme),
+            viewport_theme: Some(self.vp.viewport_theme),
+            show_grid: self.vp.show_grid,
+            show_rulers: self.vp.show_rulers,
+            show_overhangs: self.vp.show_overhangs,
+            show_build_cage: self.vp.show_build_cage,
         });
     }
 
@@ -1501,6 +1682,48 @@ impl FerriSlicerApp {
         }
     }
 
+    fn import_orca_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import External Slicer Config (OrcaSlicer, Bambu Studio, PrusaSlicer, SuperSlicer)")
+            .add_filter(
+                "Slicer Configs (.orca_printer, .orca_filament, .bbsflmt, .json, .ini)",
+                &["orca_printer", "orca_filament", "bbsflmt", "json", "JSON", "ini", "INI"],
+            )
+            .pick_file()
+        {
+            match stage_external_config_file(
+                &path,
+                &self.printers,
+                &self.filaments,
+                &self.processes,
+                self.active_printer,
+                self.active_filament,
+                self.active_process,
+            ) {
+                Ok(items) => {
+                    self.import_review_file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("config")
+                        .to_string();
+                    self.import_review_items = items;
+                    self.import_review_selected_idx = 0;
+                    self.import_review_filter.clear();
+                    self.app_settings_open = false;
+                    self.import_review_open = true;
+                    self.status_message = format!(
+                        "Loaded {} preset(s) from '{}' — review & confirm import",
+                        self.import_review_items.len(),
+                        self.import_review_file
+                    );
+                }
+                Err(err) => {
+                    self.status_message = format!("Config import failed: {err}");
+                }
+            }
+        }
+    }
+
     fn import_mesh_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Import 3D Geometry into Current Plate")
@@ -1782,11 +2005,13 @@ impl FerriSlicerApp {
                 || self.shortcuts_open
                 || self.db_modal.is_some()
                 || self.about_open
+                || self.app_settings_open
             {
                 self.command_palette_open = false;
                 self.shortcuts_open = false;
                 self.db_modal = None;
                 self.about_open = false;
+                self.app_settings_open = false;
             } else if self.show_start_screen {
                 self.show_start_screen = false;
             }
@@ -1794,13 +2019,25 @@ impl FerriSlicerApp {
         }
 
         // Global Ctrl/Cmd shortcuts work even while focus is inside most panels.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma)) {
+            self.app_settings_open = !self.app_settings_open;
+            if self.app_settings_open {
+                self.app_settings_tab = AppSettingsTab::General;
+            }
+            return;
+        }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             self.command_palette_open = !self.command_palette_open;
             self.command_query.clear();
             return;
         }
         if ctx.input(|i| i.key_pressed(Key::F1)) {
-            self.shortcuts_open = !self.shortcuts_open;
+            if self.app_settings_open && self.app_settings_tab == AppSettingsTab::Help {
+                self.app_settings_open = false;
+            } else {
+                self.app_settings_open = true;
+                self.app_settings_tab = AppSettingsTab::Help;
+            }
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::O)) {
@@ -2250,7 +2487,26 @@ impl eframe::App for FerriSlicerApp {
             self.draw_unsaved_project_modal(ctx, &tokens);
         }
         if self.about_open {
-            self.draw_about_modal(ctx, &tokens);
+            self.about_open = false;
+            self.app_settings_open = true;
+            self.app_settings_tab = AppSettingsTab::About;
+        }
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            self.app_settings_open = true;
+            self.app_settings_tab = AppSettingsTab::Help;
+        }
+        if self.app_settings_open {
+            self.draw_app_settings_modal(ctx, &tokens);
+        }
+        if self.import_review_open {
+            self.draw_import_review_modal(ctx, &tokens);
+        }
+
+        // Apply persisted "Start maximized" preference once on startup (skipped for headless screenshots)
+        if self.start_maximized && !self.applied_initial_maximize && self.screenshot_path.is_none() {
+            self.applied_initial_maximize = true;
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
         }
 
         // Crisp 1px outer frame border for the unified borderless window (when not maximized)
@@ -2486,6 +2742,20 @@ impl FerriSlicerApp {
                 ui.separator();
                 ui.add_space(4.0);
 
+                if icon_only_button_active(
+                    ui,
+                    Icon::Settings,
+                    "FerriSlicer Settings (Ctrl+,)",
+                    self.app_settings_open && self.app_settings_tab != AppSettingsTab::Help,
+                    tokens,
+                ) {
+                    if self.app_settings_open && self.app_settings_tab != AppSettingsTab::Help {
+                        self.app_settings_open = false;
+                    } else {
+                        self.app_settings_open = true;
+                        self.app_settings_tab = AppSettingsTab::General;
+                    }
+                }
                 if icon_only_button(
                     ui,
                     Icon::SunMoon,
@@ -2493,15 +2763,21 @@ impl FerriSlicerApp {
                     tokens,
                 ) {
                     self.ui_theme = self.ui_theme.toggle();
+                    self.persist_prefs();
                 }
                 if icon_only_button_active(
                     ui,
                     Icon::Help,
-                    "Keyboard Shortcuts (? or F1)",
-                    self.shortcuts_open,
+                    "Shortcuts & Help (? or F1)",
+                    self.app_settings_open && self.app_settings_tab == AppSettingsTab::Help,
                     tokens,
                 ) {
-                    self.shortcuts_open = !self.shortcuts_open;
+                    if self.app_settings_open && self.app_settings_tab == AppSettingsTab::Help {
+                        self.app_settings_open = false;
+                    } else {
+                        self.app_settings_open = true;
+                        self.app_settings_tab = AppSettingsTab::Help;
+                    }
                 }
                 if icon_only_button(ui, Icon::Search, "Command Palette (Ctrl+K)", tokens) {
                     self.command_palette_open = true;
@@ -2777,13 +3053,11 @@ impl FerriSlicerApp {
                             if icon_only_button_active(
                                 ui,
                                 Icon::Database,
-                                &format!("Browse 3D printer database ({printer_count} printers)"),
-                                self.db_modal == Some(DbModalKind::Printers),
+                                &format!("Manage 3D printer database ({printer_count} printers)"),
+                                self.app_settings_open && self.app_settings_tab == AppSettingsTab::Printers,
                                 tokens,
                             ) {
-                                self.db_modal = Some(DbModalKind::Printers);
-                                self.db_search.clear();
-                                self.db_filter = "All".to_string();
+                                self.open_settings_tab(AppSettingsTab::Printers);
                             }
                             if icon_only_button_active(
                                 ui,
@@ -3096,13 +3370,11 @@ impl FerriSlicerApp {
                             if icon_only_button_active(
                                 ui,
                                 Icon::Database,
-                                &format!("Browse filament & material database ({fil_count} materials)"),
-                                self.db_modal == Some(DbModalKind::Filaments),
+                                &format!("Manage material & filament database ({fil_count} materials)"),
+                                self.app_settings_open && self.app_settings_tab == AppSettingsTab::Materials,
                                 tokens,
                             ) {
-                                self.db_modal = Some(DbModalKind::Filaments);
-                                self.db_search.clear();
-                                self.db_filter = "All".to_string();
+                                self.open_settings_tab(AppSettingsTab::Materials);
                             }
                             if icon_only_button_active(
                                 ui,
@@ -5289,7 +5561,7 @@ impl FerriSlicerApp {
                         RichText::new(if self.device.connected {
                             "ONLINE (SIMULATED)"
                         } else {
-                            "○ STANDBY / OFFLINE"
+                            "STANDBY / OFFLINE"
                         })
                         .size(12.5)
                         .monospace()
@@ -5467,14 +5739,10 @@ impl FerriSlicerApp {
                         "import" => self.import_mesh_dialog(),
                         "export" => self.export_gcode_dialog(),
                         "db_printers" => {
-                            self.db_modal = Some(DbModalKind::Printers);
-                            self.db_search.clear();
-                            self.db_filter = "All".to_string();
+                            self.open_settings_tab(AppSettingsTab::Printers);
                         }
                         "db_filaments" => {
-                            self.db_modal = Some(DbModalKind::Filaments);
-                            self.db_search.clear();
-                            self.db_filter = "All".to_string();
+                            self.open_settings_tab(AppSettingsTab::Materials);
                         }
                         "shortcuts" => self.shortcuts_open = true,
                         "arrange" => self.auto_arrange(),
@@ -5495,6 +5763,7 @@ impl FerriSlicerApp {
             });
     }
 
+    #[allow(dead_code)]
     fn draw_shortcuts_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
         egui::Window::new("Keyboard Shortcuts")
             .title_bar(false)
@@ -5578,7 +5847,7 @@ impl FerriSlicerApp {
                         &[
                             ("1 / 2 / 3 / 4", "Prepare / Preview / Calib / Device"),
                             ("Space", "Play / Pause toolhead simulation"),
-                            ("↑ / ↓  or  ] / [", "Next / Previous sliced layer"),
+                            ("Up / Down  or  ] / [", "Next / Previous sliced layer"),
                             ("B / I", "Toggle Browser / Inspector panels"),
                             ("T", "Toggle Solid Dark / Solid Light theme"),
                             ("? / F1", "Toggle this shortcuts reference"),
@@ -8792,14 +9061,10 @@ impl FerriSlicerApp {
                     }
                 }
                 "db_printers" => {
-                    self.db_modal = Some(DbModalKind::Printers);
-                    self.db_search.clear();
-                    self.db_filter = "All".to_string();
+                    self.open_settings_tab(AppSettingsTab::Printers);
                 }
                 "db_filaments" => {
-                    self.db_modal = Some(DbModalKind::Filaments);
-                    self.db_search.clear();
-                    self.db_filter = "All".to_string();
+                    self.open_settings_tab(AppSettingsTab::Materials);
                 }
                 "theme" => self.ui_theme = self.ui_theme.toggle(),
                 "shortcuts" => self.shortcuts_open = true,
@@ -8809,6 +9074,2379 @@ impl FerriSlicerApp {
         }
     }
 
+    fn open_settings_tab(&mut self, tab: AppSettingsTab) {
+        self.app_settings_open = true;
+        self.app_settings_tab = tab;
+        self.db_modal = None;
+        if matches!(tab, AppSettingsTab::Printers | AppSettingsTab::Materials) {
+            self.db_search.clear();
+            self.db_filter = "All".to_string();
+            self.db_selected_printer = self.active_printer.min(self.printers.len().saturating_sub(1));
+            self.db_selected_filament = self.active_filament.min(self.filaments.len().saturating_sub(1));
+        }
+    }
+
+    fn draw_app_settings_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        const THIRD_PARTY: &[(&str, &str, &str, &str)] = &[
+            ("egui", "0.31.1", "MIT OR Apache-2.0", "Immediate-mode GUI framework"),
+            ("eframe", "0.31.1", "MIT OR Apache-2.0", "Cross-platform desktop application shell"),
+            ("rayon", "1.10.0", "MIT OR Apache-2.0", "Work-stealing data-parallel slicing engine"),
+            ("serde", "1.0.219", "MIT OR Apache-2.0", "Zero-copy profile serialization"),
+            ("zip", "2.6.1", "MIT", "3MF project & OrcaSlicer preset archive I/O"),
+            ("rfd", "0.15.3", "MIT", "Native OS file dialogs"),
+            ("animateicons-egui", "0.1.0", "MIT", "Animated Lucide vector icons"),
+        ];
+        const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "FILE & PROJECT",
+                &[
+                    ("Ctrl + Shift + O", "Open .3mf project"),
+                    ("Ctrl + S", "Save .3mf project"),
+                    ("Ctrl + Shift + S", "Save .3mf project as..."),
+                    ("Ctrl + I / Ctrl + O", "Import 3D model (STL / 3MF / OBJ)"),
+                    ("Ctrl + G / Ctrl + E", "Export G-code"),
+                    ("Ctrl + N", "New build plate"),
+                ],
+            ),
+            (
+                "SLICING & WORKSPACE",
+                &[
+                    ("Ctrl + R", "Slice active plate"),
+                    ("Ctrl + K", "Open Command Palette"),
+                    ("Ctrl + ,", "Open FerriSlicer Settings"),
+                    ("B / I", "Toggle left browser / right inspector"),
+                    ("T", "Toggle UI theme"),
+                    ("? / F1", "Open Shortcuts & Help"),
+                    ("Esc", "Close active modal or Start screen"),
+                ],
+            ),
+            (
+                "VIEWPORT & EDITING",
+                &[
+                    ("Right-drag", "Orbit 3D camera"),
+                    ("Middle-drag / Shift+Right", "Pan 3D camera"),
+                    ("Scroll wheel", "Zoom in / out"),
+                    ("Ctrl + Z / Ctrl + Y", "Undo / Redo"),
+                    ("Delete", "Delete selected object"),
+                ],
+            ),
+        ];
+
+        let mut close_req = false;
+        let mut prefs_changed = false;
+
+        egui::Window::new("FerriSlicer Settings")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(940.0, 640.0))
+            .frame(
+                Frame::new()
+                    .fill(tokens.bg_panel)
+                    .stroke(Stroke::new(1.2_f32, tokens.accent))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                // Header
+                ui.horizontal(|ui| {
+                    paint_inline_icon(ui, 22.0, Icon::Logo, tokens.accent);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("FerriSlicer Settings")
+                                .size(16.0)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Preferences, Printer & Material databases, external slicer import, shortcuts & about")
+                                .size(12.0)
+                                .color(tokens.text_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if window_chrome_button(ui, Icon::WinClose, "Close (Esc)", true, tokens) {
+                            close_req = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left navigation sidebar
+                    ui.vertical(|ui| {
+                        ui.set_width(196.0);
+                        for tab in AppSettingsTab::ALL {
+                            let active = self.app_settings_tab == tab;
+                            let count_badge = match tab {
+                                AppSettingsTab::Printers => Some(self.printers.len()),
+                                AppSettingsTab::Materials => Some(self.filaments.len()),
+                                _ => None,
+                            };
+                            let resp = Frame::new()
+                                .fill(if active { tokens.accent_soft } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { tokens.accent } else { Color32::TRANSPARENT },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(174.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(tab.label())
+                                                    .size(12.8)
+                                                    .strong()
+                                                    .color(if active {
+                                                        tokens.accent
+                                                    } else {
+                                                        tokens.text_secondary
+                                                    }),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        if let Some(cnt) = count_badge {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                Frame::new()
+                                                    .fill(if active {
+                                                        tokens.accent.gamma_multiply(0.22)
+                                                    } else {
+                                                        tokens.bg_card
+                                                    })
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .inner_margin(Margin::symmetric(5, 1))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(cnt.to_string())
+                                                                .size(11.0)
+                                                                .monospace()
+                                                                .color(if active {
+                                                                    tokens.accent
+                                                                } else {
+                                                                    tokens.text_muted
+                                                                }),
+                                                        );
+                                                    });
+                                            });
+                                        }
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if resp.clicked() {
+                                if self.app_settings_tab != tab
+                                    && matches!(tab, AppSettingsTab::Printers | AppSettingsTab::Materials)
+                                {
+                                    self.db_search.clear();
+                                    self.db_filter = "All".to_string();
+                                    self.db_selected_printer =
+                                        self.active_printer.min(self.printers.len().saturating_sub(1));
+                                    self.db_selected_filament =
+                                        self.active_filament.min(self.filaments.len().saturating_sub(1));
+                                }
+                                self.app_settings_tab = tab;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // Right content area
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        match self.app_settings_tab {
+                            AppSettingsTab::Printers => {
+                                if self.draw_settings_printers_db(ui, tokens) {
+                                    close_req = true;
+                                }
+                            }
+                            AppSettingsTab::Materials => {
+                                if self.draw_settings_materials_db(ui, tokens) {
+                                    close_req = true;
+                                }
+                            }
+                            _ => {
+                        ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
+                            match self.app_settings_tab {
+                                AppSettingsTab::Printers | AppSettingsTab::Materials => {}
+                                AppSettingsTab::General => {
+                                    sub_heading(ui, "APPEARANCE", tokens);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new("UI Theme")
+                                            .size(12.8)
+                                            .color(tokens.text_secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (theme_opt, label, swatch) in [
+                                            (UiTheme::ForgeDark, "Forge Dark", Color32::from_rgb(232, 106, 51)),
+                                            (UiTheme::SolidDark, "Solid Dark", Color32::from_rgb(68, 138, 255)),
+                                            (UiTheme::SolidLight, "Drafting Light", Color32::from_rgb(235, 238, 244)),
+                                        ] {
+                                            let selected = self.ui_theme == theme_opt;
+                                            let resp = Frame::new()
+                                                .fill(if selected { tokens.accent_soft } else { tokens.bg_card })
+                                                .stroke(Stroke::new(
+                                                    if selected { 1.4_f32 } else { 1.0_f32 },
+                                                    if selected { swatch } else { tokens.border_subtle },
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), egui::Sense::hover());
+                                                        ui.painter().circle_filled(dot.center(), 4.5, swatch);
+                                                        ui.label(
+                                                            RichText::new(label)
+                                                                .size(12.5)
+                                                                .color(if selected { tokens.text_primary } else { tokens.text_secondary }),
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .interact(egui::Sense::click());
+                                            if resp.clicked() {
+                                                self.ui_theme = theme_opt;
+                                                prefs_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
+                                    prefs_changed |= param_enum(
+                                        ui,
+                                        "Viewport theme",
+                                        "app_vptheme_cb",
+                                        &mut self.vp.viewport_theme,
+                                        &crate::theme::ViewportTheme::ALL,
+                                        |v| v.label(),
+                                        tokens,
+                                    );
+
+                                    ui.add_space(12.0);
+                                    sub_heading(ui, "WINDOW & STARTUP", tokens);
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .checkbox(&mut self.start_maximized, "Start FerriSlicer maximized (fullscreen window)")
+                                        .changed()
+                                    {
+                                        prefs_changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut self.show_start_on_launch, "Show Start screen on launch")
+                                        .changed()
+                                    {
+                                        prefs_changed = true;
+                                    }
+
+                                    ui.add_space(12.0);
+                                    sub_heading(ui, "VIEWPORT DEFAULTS", tokens);
+                                    ui.add_space(4.0);
+                                    prefs_changed |= ui.checkbox(&mut self.vp.show_grid, "Show build plate grid").changed();
+                                    prefs_changed |= ui.checkbox(&mut self.vp.show_rulers, "Show bed rulers & dimensions").changed();
+                                    prefs_changed |= ui.checkbox(&mut self.vp.show_overhangs, "Highlight overhang surfaces").changed();
+                                    prefs_changed |= ui.checkbox(&mut self.vp.show_build_cage, "Show 3D build volume cage").changed();
+
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("All preferences are saved automatically to ~/.config/ferrislicer/prefs.tsv")
+                                            .size(11.5)
+                                            .color(tokens.text_muted),
+                                    );
+                                }
+                                AppSettingsTab::Import => {
+                                    sub_heading(ui, "EXTERNAL SLICER CONFIG IMPORT", tokens);
+                                    ui.add_space(6.0);
+                                    Frame::new()
+                                        .fill(tokens.bg_card)
+                                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Import Configs from Other Slicers")
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(tokens.text_primary),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Supports OrcaSlicer (.orca_printer, .orca_filament, .json), Bambu Studio (.bbsflmt, .json), and PrusaSlicer / SuperSlicer (.ini). Before applying, you can choose to create a new prefixed profile or selectively overwrite individual parameters on any existing profile.",
+                                                    )
+                                                    .size(12.2)
+                                                    .color(tokens.text_secondary),
+                                                );
+                                                ui.add_space(10.0);
+                                                if icon_pill_button(
+                                                    ui,
+                                                    Icon::Import,
+                                                    "Import External Slicer Config...",
+                                                    true,
+                                                    tokens,
+                                                ) {
+                                                    self.import_orca_dialog();
+                                                }
+                                            });
+                                        });
+
+                                    ui.add_space(14.0);
+                                    sub_heading(ui, "LOADED DATABASES & STORAGE", tokens);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Printers: {}   |   Filaments: {}   |   Process presets: {}",
+                                            self.printers.len(),
+                                            self.filaments.len(),
+                                            self.processes.len()
+                                        ))
+                                        .size(12.5)
+                                        .color(tokens.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "User overrides & custom copies are stored in ~/.config/ferrislicer/ (printers_overrides.ini, filaments_overrides.ini, processes_overrides.ini).",
+                                        )
+                                        .size(11.8)
+                                        .color(tokens.text_muted),
+                                    );
+                                }
+                                AppSettingsTab::Help => {
+                                    for (group, rows) in SHORTCUTS {
+                                        sub_heading(ui, group, tokens);
+                                        ui.add_space(3.0);
+                                        for (key, desc) in *rows {
+                                            ui.horizontal(|ui| {
+                                                Frame::new()
+                                                    .fill(tokens.bg_input)
+                                                    .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .inner_margin(Margin::symmetric(6, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(*key)
+                                                                .size(11.8)
+                                                                .monospace()
+                                                                .strong()
+                                                                .color(tokens.accent),
+                                                        );
+                                                    });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(*desc)
+                                                        .size(12.5)
+                                                        .color(tokens.text_secondary),
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                        }
+                                        ui.add_space(8.0);
+                                    }
+                                }
+                                AppSettingsTab::About => {
+                                    sub_heading(ui, "FERRISLICER v0.0.1", tokens);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Fast, memory-safe 3D printing slicer written in 100% safe Rust (egui / eframe + rayon), modeled on OrcaSlicer's slicing physics, preset architecture, and desktop workflow.",
+                                        )
+                                        .size(12.6)
+                                        .color(tokens.text_secondary),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Includes 3D volumetric toolpath preview, lookahead print-time estimation, organic Tree & Normal supports, native .3mf project save/open, OrcaSlicer preset import, ColPic/PNG/QIDI thumbnails, and stdio MCP server (ferrislicer-mcp).",
+                                        )
+                                        .size(12.2)
+                                        .color(tokens.text_muted),
+                                    );
+                                    ui.add_space(12.0);
+                                    sub_heading(ui, "OPEN-SOURCE LIBRARIES", tokens);
+                                    ui.add_space(4.0);
+                                    for (name, ver, lic, desc) in THIRD_PARTY {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{name} {ver}"))
+                                                    .size(12.2)
+                                                    .strong()
+                                                    .color(tokens.text_primary),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("({lic})"))
+                                                    .size(11.5)
+                                                    .color(tokens.accent),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(*desc)
+                                                .size(11.5)
+                                                .color(tokens.text_muted),
+                                        );
+                                        ui.add_space(3.0);
+                                    }
+                                }
+                            }
+                        });
+                            }
+                        }
+                    });
+                });
+            });
+
+        if prefs_changed {
+            self.persist_prefs();
+        }
+        if close_req {
+            self.app_settings_open = false;
+        }
+    }
+
+    fn db_metric_card(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &str,
+        sub: &str,
+        tokens: &ThemeTokens,
+    ) {
+        Frame::new()
+            .fill(tokens.bg_panel)
+            .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .size(10.5)
+                            .strong()
+                            .color(tokens.text_muted),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(value)
+                            .size(13.0)
+                            .strong()
+                            .monospace()
+                            .color(tokens.text_primary),
+                    );
+                    if !sub.is_empty() {
+                        ui.label(
+                            RichText::new(sub)
+                                .size(11.0)
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                });
+            });
+    }
+
+    /// Returns true if the Settings modal should close (e.g., when jumping to Printer Settings editor).
+    fn draw_settings_printers_db(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) -> bool {
+        let mut close_settings = false;
+        let mut activate_idx: Option<usize> = None;
+        let mut edit_idx: Option<usize> = None;
+        let mut duplicate_idx: Option<usize> = None;
+        let mut reset_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut toggle_fav_key: Option<String> = None;
+        let mut launch_import = false;
+
+        // Top search + import action bar
+        ui.horizontal(|ui| {
+            paint_inline_icon(ui, 18.0, Icon::Search, tokens.accent);
+            let search_w = (ui.available_width() - 160.0).max(200.0);
+            ui.add_sized(
+                vec2(search_w, 32.0),
+                egui::TextEdit::singleline(&mut self.db_search)
+                    .font(egui::FontId::proportional(13.5))
+                    .margin(Margin::symmetric(10, 6))
+                    .hint_text("Search vendor, model, CoreXY, Klipper, Marlin, 350..."),
+            );
+            if !self.db_search.is_empty()
+                && ui
+                    .add_sized(vec2(28.0, 32.0), egui::Button::new(RichText::new("X").size(13.0)))
+                    .on_hover_text("Clear search")
+                    .clicked()
+            {
+                self.db_search.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_pill_button(ui, Icon::Import, "Import...", false, tokens) {
+                    launch_import = true;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Quick filter chips (All, Favorites, Custom, major brands)
+        let filters = [
+            "All",
+            "Favorites",
+            "Custom",
+            "Artillery",
+            "Bambu Lab",
+            "Prusa",
+            "Creality",
+            "Voron",
+            "QIDI",
+            "Elegoo",
+            "Anycubic",
+            "Sovol",
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for f in filters {
+                let active = self.db_filter == f;
+                let btn = egui::Button::new(
+                    RichText::new(f)
+                        .size(13.0)
+                        .strong()
+                        .color(if active {
+                            tokens.accent_text
+                        } else {
+                            tokens.text_secondary
+                        }),
+                )
+                .fill(if active {
+                    tokens.accent
+                } else {
+                    tokens.bg_card
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active {
+                        tokens.accent
+                    } else {
+                        tokens.border_subtle
+                    },
+                ))
+                .min_size(vec2(0.0, 28.0))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(btn).clicked() {
+                    self.db_filter = f.to_string();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // Compute filtered + sorted list (favorites first, then active, then alphabetical)
+        let q = self.db_search.trim().to_ascii_lowercase();
+        let mut filtered: Vec<usize> = (0..self.printers.len())
+            .filter(|&i| {
+                let p = &self.printers[i];
+                let key = profile_key(&p.vendor, &p.name);
+                let is_fav = self.favorite_printers.contains(&key);
+                let factory = self
+                    .factory_printers
+                    .iter()
+                    .find(|d| d.vendor.eq_ignore_ascii_case(&p.vendor) && d.name.eq_ignore_ascii_case(&p.name));
+                let is_custom_or_mod = factory.is_none_or(|d| p.differs_from(d));
+
+                let pass_chip = match self.db_filter.as_str() {
+                    "All" => true,
+                    "Favorites" => is_fav,
+                    "Custom" => is_custom_or_mod,
+                    vendor => p.vendor.eq_ignore_ascii_case(vendor),
+                };
+                if !pass_chip {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {:.0}x{:.0}x{:.0}",
+                    p.vendor,
+                    p.name,
+                    p.kinematics.label(),
+                    p.gcode_flavor.label(),
+                    p.build_volume.x,
+                    p.build_volume.y,
+                    p.build_volume.z
+                )
+                .to_ascii_lowercase();
+                hay.contains(&q)
+            })
+            .collect();
+        filtered.sort_by_key(|&i| {
+            let p = &self.printers[i];
+            let is_fav = self
+                .favorite_printers
+                .contains(&profile_key(&p.vendor, &p.name));
+            (!is_fav, i != self.active_printer, i)
+        });
+
+        ui.label(
+            RichText::new(format!(
+                "Showing {} of {} printers  •  Click to inspect, double-click to activate",
+                filtered.len(),
+                self.printers.len()
+            ))
+            .size(11.5)
+            .color(tokens.text_muted),
+        );
+        ui.add_space(6.0);
+
+        if self.db_selected_printer >= self.printers.len() && !self.printers.is_empty() {
+            self.db_selected_printer = 0;
+        }
+
+        // Master-Detail 2-column layout
+        let total_w = (ui.available_width() - 4.0).max(520.0);
+        let left_w = (total_w * 0.50).floor();
+        let right_w = (total_w - left_w - 16.0).max(220.0).floor();
+
+        ui.horizontal_top(|ui| {
+            // Left: Master scrollable list
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                ScrollArea::vertical()
+                    .id_salt("settings_printers_master_scroll")
+                    .max_height(430.0)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            Frame::new()
+                                .fill(tokens.bg_card)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("No printers match the current filter.")
+                                            .size(12.5)
+                                            .color(tokens.text_muted),
+                                    );
+                                });
+                        }
+                        for i in &filtered {
+                            let idx = *i;
+                            let p = &self.printers[idx];
+                            let key = profile_key(&p.vendor, &p.name);
+                            let is_fav = self.favorite_printers.contains(&key);
+                            let is_active = idx == self.active_printer;
+                            let is_selected = idx == self.db_selected_printer;
+                            let factory = self.factory_printers.iter().find(|d| {
+                                d.vendor.eq_ignore_ascii_case(&p.vendor)
+                                    && d.name.eq_ignore_ascii_case(&p.name)
+                            });
+                            let is_custom = factory.is_none();
+                            let is_mod = factory.is_some_and(|d| p.differs_from(d));
+
+                            let fill = if is_selected {
+                                tokens.accent_soft
+                            } else {
+                                tokens.bg_card
+                            };
+                            let border = if is_selected {
+                                tokens.accent
+                            } else if is_active {
+                                tokens.accent.gamma_multiply(0.55)
+                            } else {
+                                tokens.border_subtle
+                            };
+
+                            let card_resp = Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(9, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(left_w - 28.0);
+                                    ui.set_max_width(left_w - 28.0);
+                                    ui.horizontal(|ui| {
+                                        let text_w = (left_w - 66.0).max(140.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(text_w);
+                                            ui.set_max_width(text_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!("{} {}", p.vendor, p.name))
+                                                        .size(12.8)
+                                                        .strong()
+                                                        .color(tokens.text_primary),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                            if is_active || is_custom || is_mod {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if is_active {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("ACTIVE")
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .monospace()
+                                                                    .color(tokens.accent),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                    if is_custom {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("CUSTOM")
+                                                                    .size(10.0)
+                                                                    .monospace()
+                                                                    .color(tokens.success),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    } else if is_mod {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("MOD")
+                                                                    .size(10.0)
+                                                                    .monospace()
+                                                                    .color(tokens.warning),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{:.0}×{:.0}×{:.0} mm  •  {}  •  {}",
+                                                        p.build_volume.x,
+                                                        p.build_volume.y,
+                                                        p.build_volume.z,
+                                                        p.kinematics.label(),
+                                                        p.gcode_flavor.label()
+                                                    ))
+                                                    .size(11.2)
+                                                    .monospace()
+                                                    .color(tokens.text_muted),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if star_toggle_button(
+                                                ui,
+                                                is_fav,
+                                                if is_fav {
+                                                    "Remove from favorites"
+                                                } else {
+                                                    "Add to favorites"
+                                                },
+                                                tokens,
+                                            ) {
+                                                toggle_fav_key = Some(key);
+                                            }
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+
+                            if card_resp.double_clicked() {
+                                self.db_selected_printer = idx;
+                                activate_idx = Some(idx);
+                            } else if card_resp.clicked() {
+                                self.db_selected_printer = idx;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // Right: Detail Inspector panel
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                if let Some(p) = self.printers.get(self.db_selected_printer).cloned() {
+                    let sel = self.db_selected_printer;
+                    let key = profile_key(&p.vendor, &p.name);
+                    let is_fav = self.favorite_printers.contains(&key);
+                    let is_active = sel == self.active_printer;
+                    let factory = self.factory_printers.iter().find(|d| {
+                        d.vendor.eq_ignore_ascii_case(&p.vendor)
+                            && d.name.eq_ignore_ascii_case(&p.name)
+                    });
+                    let is_custom = factory.is_none();
+                    let is_mod = factory.is_some_and(|d| p.differs_from(d));
+
+                    Frame::new()
+                        .fill(tokens.bg_card)
+                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_height(410.0);
+                            ui.vertical(|ui| {
+                                // Header
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(&p.vendor)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(tokens.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(&p.name)
+                                                .size(15.5)
+                                                .strong()
+                                                .color(tokens.text_primary),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if star_toggle_button(
+                                            ui,
+                                            is_fav,
+                                            if is_fav { "Remove favorite" } else { "Add favorite" },
+                                            tokens,
+                                        ) {
+                                            toggle_fav_key = Some(key);
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if is_active {
+                                        ui.label(
+                                            RichText::new("ACTIVE PRINTER")
+                                                .size(10.5)
+                                                .strong()
+                                                .monospace()
+                                                .color(tokens.accent),
+                                        );
+                                    }
+                                    if p.enclosed {
+                                        ui.label(
+                                            RichText::new("ENCLOSED")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.success),
+                                        );
+                                    }
+                                    if is_custom {
+                                        ui.label(
+                                            RichText::new("CUSTOM PROFILE")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.success),
+                                        );
+                                    } else if is_mod {
+                                        ui.label(
+                                            RichText::new("MODIFIED")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.warning),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                // 2x2 Key Specs Grid
+                                ui.columns(2, |cols| {
+                                    Self::db_metric_card(
+                                        &mut cols[0],
+                                        "BUILD VOLUME",
+                                        &format!(
+                                            "{:.0}×{:.0}×{:.0} mm",
+                                            p.build_volume.x, p.build_volume.y, p.build_volume.z
+                                        ),
+                                        &format!("Nozzle {:.2} mm ({})", p.nozzle_diameter, p.nozzle_type.label()),
+                                        tokens,
+                                    );
+                                    Self::db_metric_card(
+                                        &mut cols[1],
+                                        "ARCHITECTURE",
+                                        p.kinematics.label(),
+                                        &format!("{}  •  {}", p.gcode_flavor.label(), p.extruder_type.label()),
+                                        tokens,
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.columns(2, |cols| {
+                                    Self::db_metric_card(
+                                        &mut cols[0],
+                                        "MOTION LIMITS",
+                                        &format!("{:.0} mm/s", p.max_speed_mm_s),
+                                        &format!("Accel {:.0} mm/s²  •  Jerk {:.0}", p.max_accel_mm_s2, p.max_jerk_xy),
+                                        tokens,
+                                    );
+                                    Self::db_metric_card(
+                                        &mut cols[1],
+                                        "THERMAL & RETRACT",
+                                        &format!("{:.0}°C / {:.0}°C", p.max_nozzle_temp, p.max_bed_temp),
+                                        &format!("Retract {:.1} mm  •  Z-hop {:.2} mm", p.retraction_length, p.z_hop),
+                                        tokens,
+                                    );
+                                });
+
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Thumbnails: {}  •  Start G-code: {} lines",
+                                        p.thumbnail_format.label(),
+                                        p.machine_start_gcode.lines().count()
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                                );
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(10.0);
+
+                                // Primary actions
+                                ui.horizontal(|ui| {
+                                    let act_btn = egui::Button::new(
+                                        RichText::new(if is_active {
+                                            "Currently Active"
+                                        } else {
+                                            "Set as Active Printer"
+                                        })
+                                        .size(12.6)
+                                        .strong()
+                                        .color(if is_active {
+                                            tokens.text_muted
+                                        } else {
+                                            Color32::WHITE
+                                        }),
+                                    )
+                                    .fill(if is_active {
+                                        tokens.bg_panel
+                                    } else {
+                                        tokens.accent
+                                    })
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui.add_enabled(!is_active, act_btn).clicked() {
+                                        activate_idx = Some(sel);
+                                    }
+                                    if icon_pill_button(ui, Icon::Settings, "Edit Settings...", false, tokens) {
+                                        edit_idx = Some(sel);
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button(RichText::new("Duplicate").size(12.0)).clicked() {
+                                        duplicate_idx = Some(sel);
+                                    }
+                                    if is_mod && ui.button(RichText::new("Reset to Default").size(12.0)).clicked() {
+                                        reset_idx = Some(sel);
+                                    }
+                                    if is_custom && self.printers.len() > 1 {
+                                        let del_btn = egui::Button::new(
+                                            RichText::new("Delete Custom")
+                                                .size(12.0)
+                                                .color(tokens.danger),
+                                        );
+                                        if ui.add(del_btn).clicked() {
+                                            delete_idx = Some(sel);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        });
+
+        // Apply deferred actions
+        if let Some(key) = toggle_fav_key {
+            if !self.favorite_printers.remove(&key) {
+                self.favorite_printers.insert(key);
+            }
+            self.persist_prefs();
+        }
+        if let Some(idx) = activate_idx {
+            self.active_printer = idx;
+            self.persist_prefs();
+            self.current_plate_mut().slice_result = None;
+            self.status_message = format!("Active printer: {}", self.printers[idx].display_name());
+        }
+        if let Some(idx) = edit_idx {
+            self.active_printer = idx;
+            self.persist_prefs();
+            self.printer_settings_open = true;
+            close_settings = true;
+        }
+        if let Some(idx) = duplicate_idx {
+            let mut copy = self.printers[idx].clone();
+            let base = copy.name.clone();
+            let mut n = 1usize;
+            loop {
+                let candidate = if n == 1 {
+                    format!("{base} (Copy)")
+                } else {
+                    format!("{base} (Copy {n})")
+                };
+                if !self
+                    .printers
+                    .iter()
+                    .any(|x| x.vendor.eq_ignore_ascii_case(&copy.vendor) && x.name.eq_ignore_ascii_case(&candidate))
+                {
+                    copy.name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+            self.printers.push(copy);
+            let new_idx = self.printers.len() - 1;
+            self.db_selected_printer = new_idx;
+            PrinterProfile::save_overrides(&self.printers);
+            self.status_message = format!("Duplicated printer '{}'", self.printers[new_idx].display_name());
+        }
+        if let Some(idx) = reset_idx {
+            let p = &self.printers[idx];
+            if let Some(def) = self
+                .factory_printers
+                .iter()
+                .find(|d| d.vendor.eq_ignore_ascii_case(&p.vendor) && d.name.eq_ignore_ascii_case(&p.name))
+                .cloned()
+            {
+                self.printers[idx] = def;
+                PrinterProfile::save_overrides(&self.printers);
+                self.current_plate_mut().slice_result = None;
+                self.status_message = format!("Reset printer '{}' to factory defaults", self.printers[idx].display_name());
+            }
+        }
+        if let Some(idx) = delete_idx {
+            if self.printers.len() > 1 {
+                let removed = self.printers.remove(idx);
+                if self.active_printer == idx {
+                    self.active_printer = idx.min(self.printers.len() - 1);
+                } else if self.active_printer > idx {
+                    self.active_printer -= 1;
+                }
+                self.db_selected_printer = idx.min(self.printers.len() - 1);
+                PrinterProfile::save_overrides(&self.printers);
+                self.persist_prefs();
+                self.status_message = format!("Deleted custom printer '{}'", removed.display_name());
+            }
+        }
+        if launch_import {
+            self.import_orca_dialog();
+        }
+
+        close_settings
+    }
+
+    /// Returns true if the Settings modal should close (e.g., when jumping to Filament Settings editor).
+    fn draw_settings_materials_db(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) -> bool {
+        let mut close_settings = false;
+        let mut activate_idx: Option<usize> = None;
+        let mut edit_idx: Option<usize> = None;
+        let mut duplicate_idx: Option<usize> = None;
+        let mut reset_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+        let mut toggle_fav_key: Option<String> = None;
+        let mut launch_import = false;
+
+        // Top search + import bar
+        ui.horizontal(|ui| {
+            paint_inline_icon(ui, 18.0, Icon::Search, tokens.accent);
+            let search_w = (ui.available_width() - 160.0).max(200.0);
+            ui.add_sized(
+                vec2(search_w, 32.0),
+                egui::TextEdit::singleline(&mut self.db_search)
+                    .font(egui::FontId::proportional(13.5))
+                    .margin(Margin::symmetric(10, 6))
+                    .hint_text("Search brand, polymer, PLA, PETG, ASA, TPU, PA-CF..."),
+            );
+            if !self.db_search.is_empty()
+                && ui
+                    .add_sized(vec2(28.0, 32.0), egui::Button::new(RichText::new("X").size(13.0)))
+                    .on_hover_text("Clear search")
+                    .clicked()
+            {
+                self.db_search.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_pill_button(ui, Icon::Import, "Import...", false, tokens) {
+                    launch_import = true;
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        let filters = [
+            "All",
+            "Favorites",
+            "Custom",
+            "PLA",
+            "PETG",
+            "ABS",
+            "ASA",
+            "TPU",
+            "PA-CF",
+            "PC",
+            "PVA",
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for f in filters {
+                let active = self.db_filter == f;
+                let btn = egui::Button::new(
+                    RichText::new(f)
+                        .size(13.0)
+                        .strong()
+                        .color(if active {
+                            tokens.accent_text
+                        } else {
+                            tokens.text_secondary
+                        }),
+                )
+                .fill(if active {
+                    tokens.accent
+                } else {
+                    tokens.bg_card
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active {
+                        tokens.accent
+                    } else {
+                        tokens.border_subtle
+                    },
+                ))
+                .min_size(vec2(0.0, 28.0))
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(btn).clicked() {
+                    self.db_filter = f.to_string();
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        let q = self.db_search.trim().to_ascii_lowercase();
+        let mut filtered: Vec<usize> = (0..self.filaments.len())
+            .filter(|&i| {
+                let f = &self.filaments[i];
+                let key = profile_key(&f.vendor, &f.name);
+                let is_fav = self.favorite_filaments.contains(&key);
+                let factory = self
+                    .factory_filaments
+                    .iter()
+                    .find(|d| d.vendor.eq_ignore_ascii_case(&f.vendor) && d.name.eq_ignore_ascii_case(&f.name));
+                let is_custom_or_mod = factory.is_none_or(|d| f.differs_from(d));
+
+                let pass_chip = match self.db_filter.as_str() {
+                    "All" => true,
+                    "Favorites" => is_fav,
+                    "Custom" => is_custom_or_mod,
+                    mat => f.material.to_ascii_uppercase().starts_with(mat),
+                };
+                if !pass_chip {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let hay = format!("{} {} {}", f.vendor, f.name, f.material).to_ascii_lowercase();
+                hay.contains(&q)
+            })
+            .collect();
+        filtered.sort_by_key(|&i| {
+            let f = &self.filaments[i];
+            let is_fav = self
+                .favorite_filaments
+                .contains(&profile_key(&f.vendor, &f.name));
+            (!is_fav, i != self.active_filament, i)
+        });
+
+        ui.label(
+            RichText::new(format!(
+                "Showing {} of {} materials  •  Click to inspect, double-click to activate",
+                filtered.len(),
+                self.filaments.len()
+            ))
+            .size(11.5)
+            .color(tokens.text_muted),
+        );
+        ui.add_space(6.0);
+
+        if self.db_selected_filament >= self.filaments.len() && !self.filaments.is_empty() {
+            self.db_selected_filament = 0;
+        }
+
+        let total_w = (ui.available_width() - 4.0).max(520.0);
+        let left_w = (total_w * 0.50).floor();
+        let right_w = (total_w - left_w - 16.0).max(220.0).floor();
+
+        ui.horizontal_top(|ui| {
+            // Left: Master scrollable list
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                ScrollArea::vertical()
+                    .id_salt("settings_materials_master_scroll")
+                    .max_height(430.0)
+                    .show(ui, |ui| {
+                        if filtered.is_empty() {
+                            Frame::new()
+                                .fill(tokens.bg_card)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(16))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("No materials match the current filter.")
+                                            .size(12.5)
+                                            .color(tokens.text_muted),
+                                    );
+                                });
+                        }
+                        for i in &filtered {
+                            let idx = *i;
+                            let f = &self.filaments[idx];
+                            let key = profile_key(&f.vendor, &f.name);
+                            let is_fav = self.favorite_filaments.contains(&key);
+                            let is_active = idx == self.active_filament;
+                            let is_selected = idx == self.db_selected_filament;
+                            let factory = self.factory_filaments.iter().find(|d| {
+                                d.vendor.eq_ignore_ascii_case(&f.vendor)
+                                    && d.name.eq_ignore_ascii_case(&f.name)
+                            });
+                            let is_custom = factory.is_none();
+                            let is_mod = factory.is_some_and(|d| f.differs_from(d));
+                            let sw = Color32::from_rgb(f.color[0], f.color[1], f.color[2]);
+
+                            let fill = if is_selected {
+                                tokens.accent_soft
+                            } else {
+                                tokens.bg_card
+                            };
+                            let border = if is_selected {
+                                tokens.accent
+                            } else if is_active {
+                                tokens.accent.gamma_multiply(0.55)
+                            } else {
+                                tokens.border_subtle
+                            };
+
+                            let card_resp = Frame::new()
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(9, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(left_w - 28.0);
+                                    ui.set_max_width(left_w - 28.0);
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            vec2(13.0, 13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(r.center(), 5.5, sw);
+                                        let text_w = (left_w - 86.0).max(120.0);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(text_w);
+                                            ui.set_max_width(text_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(f.display_name())
+                                                        .size(12.8)
+                                                        .strong()
+                                                        .color(tokens.text_primary),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                            if is_active || is_custom || is_mod {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if is_active {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("ACTIVE")
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .monospace()
+                                                                    .color(tokens.accent),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                    if is_custom {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("CUSTOM")
+                                                                    .size(10.0)
+                                                                    .monospace()
+                                                                    .color(tokens.success),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    } else if is_mod {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new("MOD")
+                                                                    .size(10.0)
+                                                                    .monospace()
+                                                                    .color(tokens.warning),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    }
+                                                });
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "{}  •  {:.0}°C / {:.0}°C  •  {:.1} mm³/s",
+                                                        f.material,
+                                                        f.nozzle_temp,
+                                                        f.bed_temp,
+                                                        f.max_volumetric_speed
+                                                    ))
+                                                    .size(11.2)
+                                                    .monospace()
+                                                    .color(tokens.text_muted),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if star_toggle_button(
+                                                ui,
+                                                is_fav,
+                                                if is_fav {
+                                                    "Remove from favorites"
+                                                } else {
+                                                    "Add to favorites"
+                                                },
+                                                tokens,
+                                            ) {
+                                                toggle_fav_key = Some(key);
+                                            }
+                                        });
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+
+                            if card_resp.double_clicked() {
+                                self.db_selected_filament = idx;
+                                activate_idx = Some(idx);
+                            } else if card_resp.clicked() {
+                                self.db_selected_filament = idx;
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+            ui.add_space(8.0);
+
+            // Right: Detail Inspector panel
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                if let Some(f) = self.filaments.get(self.db_selected_filament).cloned() {
+                    let sel = self.db_selected_filament;
+                    let key = profile_key(&f.vendor, &f.name);
+                    let is_fav = self.favorite_filaments.contains(&key);
+                    let is_active = sel == self.active_filament;
+                    let factory = self.factory_filaments.iter().find(|d| {
+                        d.vendor.eq_ignore_ascii_case(&f.vendor)
+                            && d.name.eq_ignore_ascii_case(&f.name)
+                    });
+                    let is_custom = factory.is_none();
+                    let is_mod = factory.is_some_and(|d| f.differs_from(d));
+                    let sw = Color32::from_rgb(f.color[0], f.color[1], f.color[2]);
+
+                    Frame::new()
+                        .fill(tokens.bg_card)
+                        .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_min_height(410.0);
+                            ui.vertical(|ui| {
+                                // Header with swatch
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        vec2(26.0, 26.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(r.center(), 11.0, sw);
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        11.0,
+                                        Stroke::new(1.0_f32, tokens.border_strong),
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}  •  {}", f.vendor, f.material))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(tokens.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(&f.name)
+                                                .size(15.0)
+                                                .strong()
+                                                .color(tokens.text_primary),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if star_toggle_button(
+                                            ui,
+                                            is_fav,
+                                            if is_fav { "Remove favorite" } else { "Add favorite" },
+                                            tokens,
+                                        ) {
+                                            toggle_fav_key = Some(key);
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if is_active {
+                                        ui.label(
+                                            RichText::new("ACTIVE MATERIAL")
+                                                .size(10.5)
+                                                .strong()
+                                                .monospace()
+                                                .color(tokens.accent),
+                                        );
+                                    }
+                                    if f.needs_enclosure {
+                                        ui.label(
+                                            RichText::new("ENCLOSURE")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.warning),
+                                        );
+                                    }
+                                    if f.abrasive {
+                                        ui.label(
+                                            RichText::new("ABRASIVE")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.danger),
+                                        );
+                                    }
+                                    if is_custom {
+                                        ui.label(
+                                            RichText::new("CUSTOM PROFILE")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.success),
+                                        );
+                                    } else if is_mod {
+                                        ui.label(
+                                            RichText::new("MODIFIED")
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(tokens.warning),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+
+                                // 2x2 Key Specs Grid
+                                ui.columns(2, |cols| {
+                                    Self::db_metric_card(
+                                        &mut cols[0],
+                                        "NOZZLE / BED TEMP",
+                                        &format!("{:.0}°C / {:.0}°C", f.nozzle_temp, f.bed_temp),
+                                        &format!("1st layer {:.0}°C / {:.0}°C", f.first_layer_nozzle_temp, f.first_layer_bed_temp),
+                                        tokens,
+                                    );
+                                    Self::db_metric_card(
+                                        &mut cols[1],
+                                        "FLOW & VOLUMETRIC",
+                                        &format!("{:.1} mm³/s", f.max_volumetric_speed),
+                                        &format!("Flow {:.2}  •  PA {:.3}", f.flow_ratio, f.pressure_advance),
+                                        tokens,
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.columns(2, |cols| {
+                                    Self::db_metric_card(
+                                        &mut cols[0],
+                                        "COOLING",
+                                        &format!("Fan {:.0}% - {:.0}%", f.min_fan_speed_pct, f.fan_percent),
+                                        &format!("Off first {} layers  •  Min {:.0}s", f.no_cooling_first_layers, f.fan_min_layer_time_s),
+                                        tokens,
+                                    );
+                                    Self::db_metric_card(
+                                        &mut cols[1],
+                                        "PHYSICAL & COST",
+                                        &format!("${:.0}/kg", f.cost_per_kg),
+                                        &format!("{:.2} g/cm³  •  {:.2} mm", f.density_g_cm3, f.diameter_mm),
+                                        tokens,
+                                    );
+                                });
+
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Softening: {:.0}°C  •  Shrinkage XY: {:.2}%",
+                                        f.softening_temp, f.shrinkage_xy_pct
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                                );
+
+                                ui.add_space(14.0);
+                                ui.separator();
+                                ui.add_space(10.0);
+
+                                // Primary actions
+                                ui.horizontal(|ui| {
+                                    let act_btn = egui::Button::new(
+                                        RichText::new(if is_active {
+                                            "Currently Active"
+                                        } else {
+                                            "Set as Active Material"
+                                        })
+                                        .size(12.6)
+                                        .strong()
+                                        .color(if is_active {
+                                            tokens.text_muted
+                                        } else {
+                                            Color32::WHITE
+                                        }),
+                                    )
+                                    .fill(if is_active {
+                                        tokens.bg_panel
+                                    } else {
+                                        tokens.accent
+                                    })
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui.add_enabled(!is_active, act_btn).clicked() {
+                                        activate_idx = Some(sel);
+                                    }
+                                    if icon_pill_button(ui, Icon::Settings, "Edit Settings...", false, tokens) {
+                                        edit_idx = Some(sel);
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button(RichText::new("Duplicate").size(12.0)).clicked() {
+                                        duplicate_idx = Some(sel);
+                                    }
+                                    if is_mod && ui.button(RichText::new("Reset to Default").size(12.0)).clicked() {
+                                        reset_idx = Some(sel);
+                                    }
+                                    if is_custom && self.filaments.len() > 1 {
+                                        let del_btn = egui::Button::new(
+                                            RichText::new("Delete Custom")
+                                                .size(12.0)
+                                                .color(tokens.danger),
+                                        );
+                                        if ui.add(del_btn).clicked() {
+                                            delete_idx = Some(sel);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            });
+        });
+
+        // Apply deferred actions
+        if let Some(key) = toggle_fav_key {
+            if !self.favorite_filaments.remove(&key) {
+                self.favorite_filaments.insert(key);
+            }
+            self.persist_prefs();
+        }
+        if let Some(idx) = activate_idx {
+            self.active_filament = idx;
+            self.persist_prefs();
+            let col = self.filaments[idx].color;
+            let plate = self.current_plate_mut();
+            for o in &mut plate.objects {
+                o.color = col;
+            }
+            plate.slice_result = None;
+            self.status_message = format!("Active material: {}", self.filaments[idx].display_name());
+        }
+        if let Some(idx) = edit_idx {
+            self.active_filament = idx;
+            self.persist_prefs();
+            self.filament_settings_open = true;
+            close_settings = true;
+        }
+        if let Some(idx) = duplicate_idx {
+            let mut copy = self.filaments[idx].clone();
+            let base = copy.name.clone();
+            let mut n = 1usize;
+            loop {
+                let candidate = if n == 1 {
+                    format!("{base} (Copy)")
+                } else {
+                    format!("{base} (Copy {n})")
+                };
+                if !self
+                    .filaments
+                    .iter()
+                    .any(|x| x.vendor.eq_ignore_ascii_case(&copy.vendor) && x.name.eq_ignore_ascii_case(&candidate))
+                {
+                    copy.name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+            self.filaments.push(copy);
+            let new_idx = self.filaments.len() - 1;
+            self.db_selected_filament = new_idx;
+            FilamentProfile::save_overrides(&self.filaments);
+            self.status_message = format!("Duplicated material '{}'", self.filaments[new_idx].display_name());
+        }
+        if let Some(idx) = reset_idx {
+            let f = &self.filaments[idx];
+            if let Some(def) = self
+                .factory_filaments
+                .iter()
+                .find(|d| d.vendor.eq_ignore_ascii_case(&f.vendor) && d.name.eq_ignore_ascii_case(&f.name))
+                .cloned()
+            {
+                self.filaments[idx] = def;
+                FilamentProfile::save_overrides(&self.filaments);
+                self.current_plate_mut().slice_result = None;
+                self.status_message = format!("Reset material '{}' to factory defaults", self.filaments[idx].display_name());
+            }
+        }
+        if let Some(idx) = delete_idx {
+            if self.filaments.len() > 1 {
+                let removed = self.filaments.remove(idx);
+                if self.active_filament == idx {
+                    self.active_filament = idx.min(self.filaments.len() - 1);
+                } else if self.active_filament > idx {
+                    self.active_filament -= 1;
+                }
+                self.db_selected_filament = idx.min(self.filaments.len() - 1);
+                FilamentProfile::save_overrides(&self.filaments);
+                self.persist_prefs();
+                self.status_message = format!("Deleted custom material '{}'", removed.display_name());
+            }
+        }
+        if launch_import {
+            self.import_orca_dialog();
+        }
+
+        close_settings
+    }
+
+    fn draw_import_review_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        if self.import_review_items.is_empty() {
+            self.import_review_open = false;
+            return;
+        }
+        if self.import_review_selected_idx >= self.import_review_items.len() {
+            self.import_review_selected_idx = 0;
+        }
+
+        let mut close_req = false;
+        let mut apply_req = false;
+
+        let source_label = self.import_review_items[0].source.label();
+        let source_prefix = self.import_review_items[0].source.prefix();
+
+        egui::Window::new(format!("Import Config - {source_label}"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(860.0, 620.0))
+            .frame(
+                Frame::window(&ctx.style())
+                    .fill(tokens.bg_panel)
+                    .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                // Header bar
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Review External Slicer Import")
+                            .size(16.0)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(tokens.accent.gamma_multiply(0.18))
+                        .stroke(Stroke::new(1.0_f32, tokens.accent.gamma_multiply(0.5)))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(source_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(tokens.accent),
+                            );
+                        });
+                    ui.label(
+                        RichText::new(&self.import_review_file)
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(RichText::new("X").size(12.5).strong()).clicked() {
+                            close_req = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                // Preset selector tabs (for bundles containing printer + filament + process)
+                ui.horizontal_wrapped(|ui| {
+                    for idx in 0..self.import_review_items.len() {
+                        let active = idx == self.import_review_selected_idx;
+                        let kind_lbl = self.import_review_items[idx].kind.label();
+                        let raw_short = {
+                            let r = &self.import_review_items[idx].raw_name;
+                            if r.chars().count() > 28 {
+                                format!("{}...", r.chars().take(25).collect::<String>())
+                            } else {
+                                r.clone()
+                            }
+                        };
+                        let bg = if active {
+                            tokens.accent.gamma_multiply(0.16)
+                        } else {
+                            tokens.bg_card
+                        };
+                        let border = if active {
+                            tokens.accent
+                        } else {
+                            tokens.border_subtle
+                        };
+                        Frame::new()
+                            .fill(bg)
+                            .stroke(Stroke::new(1.0_f32, border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.import_review_items[idx].include, "");
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{kind_lbl}: {raw_short}"))
+                                                .size(12.2)
+                                                .strong()
+                                                .color(if active {
+                                                    tokens.text_primary
+                                                } else {
+                                                    tokens.text_secondary
+                                                }),
+                                        )
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if resp.clicked() {
+                                        self.import_review_selected_idx = idx;
+                                    }
+                                });
+                            });
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Active staged item details
+                let sel_idx = self.import_review_selected_idx;
+                let mut target_changed = false;
+                let item_kind = self.import_review_items[sel_idx].kind;
+                let item_included = self.import_review_items[sel_idx].include;
+
+                if !item_included {
+                    ui.label(
+                        RichText::new("This preset is unchecked and will be skipped on import.")
+                            .size(12.5)
+                            .color(tokens.text_muted),
+                    );
+                } else {
+                    // Mode selector: Create New vs Overwrite Existing
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Import Action:")
+                                .size(12.8)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        let is_new =
+                            self.import_review_items[sel_idx].mode == ImportTargetMode::CreateNew;
+                        if ui
+                            .selectable_label(
+                                is_new,
+                                RichText::new(format!("Create New Profile ({source_prefix} ...)"))
+                                    .size(12.5)
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            self.import_review_items[sel_idx].mode = ImportTargetMode::CreateNew;
+                        }
+                        if ui
+                            .selectable_label(
+                                !is_new,
+                                RichText::new("Overwrite Existing Profile (Select Parameters)")
+                                    .size(12.5)
+                                    .strong(),
+                            )
+                            .clicked()
+                        {
+                            self.import_review_items[sel_idx].mode =
+                                ImportTargetMode::OverwriteExisting;
+                            target_changed = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    match self.import_review_items[sel_idx].mode {
+                        ImportTargetMode::CreateNew => {
+                            Frame::new()
+                                .fill(tokens.bg_card)
+                                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "A new {} profile will be added without modifying your existing profiles.",
+                                                item_kind.label().to_lowercase()
+                                            ))
+                                            .size(12.4)
+                                            .color(tokens.text_secondary),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("New profile name:")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(tokens.text_primary),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.import_review_items[sel_idx]
+                                                        .suggested_new_name,
+                                                )
+                                                .desired_width(360.0),
+                                            );
+                                            if ui
+                                                .button(format!("Use {source_prefix} prefix"))
+                                                .clicked()
+                                            {
+                                                let raw = self.import_review_items[sel_idx]
+                                                    .raw_name
+                                                    .trim()
+                                                    .to_string();
+                                                self.import_review_items[sel_idx]
+                                                    .suggested_new_name =
+                                                    format!("{source_prefix} {raw}");
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Imported parameters detected: {}  |  Source preset name: {}",
+                                                self.import_review_items[sel_idx].explicit_keys.len(),
+                                                self.import_review_items[sel_idx].raw_name
+                                            ))
+                                            .size(11.8)
+                                            .color(tokens.text_muted),
+                                        );
+                                    });
+                                });
+                        }
+                        ImportTargetMode::OverwriteExisting => {
+                            // Target profile picker
+                            Frame::new()
+                                .fill(tokens.bg_card)
+                                .stroke(Stroke::new(1.0_f32, tokens.border_subtle))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Target profile to update:")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(tokens.text_primary),
+                                            );
+                                            let cur_target =
+                                                self.import_review_items[sel_idx].target_idx;
+                                            let selected_text = match item_kind {
+                                                ImportKind::Printer => self
+                                                    .printers
+                                                    .get(cur_target)
+                                                    .map(|p| {
+                                                        let act = if cur_target == self.active_printer {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        format!("{} {}{}", p.vendor, p.name, act)
+                                                    })
+                                                    .unwrap_or_default(),
+                                                ImportKind::Filament => self
+                                                    .filaments
+                                                    .get(cur_target)
+                                                    .map(|f| {
+                                                        let act = if cur_target == self.active_filament {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        format!("{} {}{}", f.vendor, f.name, act)
+                                                    })
+                                                    .unwrap_or_default(),
+                                                ImportKind::Process => self
+                                                    .processes
+                                                    .get(cur_target)
+                                                    .map(|p| {
+                                                        let act = if cur_target == self.active_process {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        format!("{}{}", p.name, act)
+                                                    })
+                                                    .unwrap_or_default(),
+                                            };
+
+                                            egui::ComboBox::from_id_salt((
+                                                "import_target_combo",
+                                                sel_idx,
+                                            ))
+                                            .width(340.0)
+                                            .selected_text(selected_text)
+                                            .show_ui(ui, |ui| match item_kind {
+                                                ImportKind::Printer => {
+                                                    for (i, p) in self.printers.iter().enumerate() {
+                                                        let act = if i == self.active_printer {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        let lbl =
+                                                            format!("{} {}{}", p.vendor, p.name, act);
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.import_review_items[sel_idx]
+                                                                    .target_idx,
+                                                                i,
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            target_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                ImportKind::Filament => {
+                                                    for (i, f) in self.filaments.iter().enumerate() {
+                                                        let act = if i == self.active_filament {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        let lbl =
+                                                            format!("{} {}{}", f.vendor, f.name, act);
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.import_review_items[sel_idx]
+                                                                    .target_idx,
+                                                                i,
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            target_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                                ImportKind::Process => {
+                                                    for (i, p) in self.processes.iter().enumerate() {
+                                                        let act = if i == self.active_process {
+                                                            " (Active)"
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        let lbl = format!("{}{}", p.name, act);
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut self.import_review_items[sel_idx]
+                                                                    .target_idx,
+                                                                i,
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            target_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
+
+                                        // Warning if target model name does not appear to match imported name
+                                        let target_name_lower = match item_kind {
+                                            ImportKind::Printer => self
+                                                .printers
+                                                .get(self.import_review_items[sel_idx].target_idx)
+                                                .map(|p| format!("{} {}", p.vendor, p.name).to_ascii_lowercase())
+                                                .unwrap_or_default(),
+                                            ImportKind::Filament => self
+                                                .filaments
+                                                .get(self.import_review_items[sel_idx].target_idx)
+                                                .map(|f| format!("{} {}", f.vendor, f.name).to_ascii_lowercase())
+                                                .unwrap_or_default(),
+                                            ImportKind::Process => self
+                                                .processes
+                                                .get(self.import_review_items[sel_idx].target_idx)
+                                                .map(|p| p.name.to_ascii_lowercase())
+                                                .unwrap_or_default(),
+                                        };
+                                        let raw_lower = self.import_review_items[sel_idx]
+                                            .raw_name
+                                            .to_ascii_lowercase();
+                                        let seems_different = !target_name_lower.is_empty()
+                                            && !raw_lower.contains(&target_name_lower)
+                                            && !target_name_lower
+                                                .split_whitespace()
+                                                .any(|w| w.len() >= 4 && raw_lower.contains(w));
+                                        if seems_different {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "WARNING: Imported preset '{}' may be a different model than the selected target. Review checked parameters carefully or switch to 'Create New Profile'.",
+                                                    self.import_review_items[sel_idx].raw_name
+                                                ))
+                                                .size(11.8)
+                                                .strong()
+                                                .color(tokens.accent),
+                                            );
+                                        }
+                                    });
+                                });
+
+                            if target_changed {
+                                recompute_staged_diffs(
+                                    &mut self.import_review_items[sel_idx],
+                                    &self.printers,
+                                    &self.filaments,
+                                    &self.processes,
+                                );
+                            }
+
+                            ui.add_space(8.0);
+
+                            // Diff controls: count + Select All / None + Filter
+                            let total_diffs = self.import_review_items[sel_idx].diffs.len();
+                            let checked_diffs = self.import_review_items[sel_idx]
+                                .diffs
+                                .iter()
+                                .filter(|d| d.selected)
+                                .count();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Parameter changes: {checked_diffs} of {total_diffs} selected"
+                                    ))
+                                    .size(12.4)
+                                    .strong()
+                                    .color(tokens.text_primary),
+                                );
+                                ui.add_space(8.0);
+                                if ui.small_button("Select All").clicked() {
+                                    for d in &mut self.import_review_items[sel_idx].diffs {
+                                        d.selected = true;
+                                    }
+                                }
+                                if ui.small_button("Select None").clicked() {
+                                    for d in &mut self.import_review_items[sel_idx].diffs {
+                                        d.selected = false;
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.import_review_filter)
+                                            .hint_text("Filter parameters...")
+                                            .desired_width(180.0),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(6.0);
+
+                            // Scrollable parameter diff table with individual checkboxes
+                            let filter_q = self.import_review_filter.trim().to_ascii_lowercase();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("import_diff_scroll", sel_idx))
+                                .max_height(310.0)
+                                .show(ui, |ui| {
+                                    if self.import_review_items[sel_idx].diffs.is_empty() {
+                                        Frame::new()
+                                            .fill(tokens.bg_card)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::same(14))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("No parameter differences detected against the selected profile.")
+                                                        .size(12.5)
+                                                        .color(tokens.text_muted),
+                                                );
+                                            });
+                                    } else {
+                                        for diff in &mut self.import_review_items[sel_idx].diffs {
+                                            if !filter_q.is_empty()
+                                                && !diff.label.to_ascii_lowercase().contains(&filter_q)
+                                                && !diff.category.to_ascii_lowercase().contains(&filter_q)
+                                            {
+                                                continue;
+                                            }
+                                            Frame::new()
+                                                .fill(if diff.selected {
+                                                    tokens.bg_card
+                                                } else {
+                                                    tokens.bg_panel
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    if diff.selected {
+                                                        tokens.border_subtle
+                                                    } else {
+                                                        tokens.border_subtle.gamma_multiply(0.45)
+                                                    },
+                                                ))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(8, 5))
+                                                .show(ui, |ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.checkbox(&mut diff.selected, "");
+                                                            ui.label(
+                                                                RichText::new(format!("[{}]", diff.category))
+                                                                    .size(11.0)
+                                                                    .color(tokens.text_muted),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(diff.label)
+                                                                    .size(12.4)
+                                                                    .strong()
+                                                                    .color(if diff.selected {
+                                                                        tokens.text_primary
+                                                                    } else {
+                                                                        tokens.text_muted
+                                                                    }),
+                                                            );
+                                                            if !diff.is_multiline {
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(Align::Center),
+                                                                    |ui| {
+                                                                        ui.label(
+                                                                            RichText::new(&diff.new_value)
+                                                                                .size(12.2)
+                                                                                .strong()
+                                                                                .color(if diff.selected {
+                                                                                    tokens.accent
+                                                                                } else {
+                                                                                    tokens.text_muted
+                                                                                }),
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new("->")
+                                                                                .size(12.0)
+                                                                                .monospace()
+                                                                                .color(tokens.text_muted),
+                                                                        );
+                                                                        ui.label(
+                                                                            RichText::new(&diff.old_value)
+                                                                                .size(12.0)
+                                                                                .color(tokens.text_secondary),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            } else {
+                                                                let old_lines = diff.old_value.lines().count();
+                                                                let new_lines = diff.new_value.lines().count();
+                                                                ui.with_layout(
+                                                                    Layout::right_to_left(Align::Center),
+                                                                    |ui| {
+                                                                        ui.label(
+                                                                            RichText::new(format!(
+                                                                                "{old_lines} lines -> {new_lines} lines"
+                                                                            ))
+                                                                            .size(11.8)
+                                                                            .color(tokens.accent),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
+                                                        });
+                                                        if diff.is_multiline {
+                                                            ui.indent(&diff.key, |ui| {
+                                                                egui::CollapsingHeader::new(
+                                                                    RichText::new("Preview G-code changes")
+                                                                        .size(11.5)
+                                                                        .color(tokens.text_secondary),
+                                                                )
+                                                                .id_salt(("gcode_diff", sel_idx, &diff.key))
+                                                                .show(ui, |ui| {
+                                                                    ui.columns(2, |cols| {
+                                                                        cols[0].label(
+                                                                            RichText::new("Current")
+                                                                                .size(11.2)
+                                                                                .strong()
+                                                                                .color(tokens.text_muted),
+                                                                        );
+                                                                        let mut old_s = diff.old_value.clone();
+                                                                        cols[0].add(
+                                                                            egui::TextEdit::multiline(&mut old_s)
+                                                                                .font(egui::TextStyle::Monospace)
+                                                                                .desired_rows(5)
+                                                                                .interactive(false),
+                                                                        );
+                                                                        cols[1].label(
+                                                                            RichText::new("Imported")
+                                                                                .size(11.2)
+                                                                                .strong()
+                                                                                .color(tokens.accent),
+                                                                        );
+                                                                        let mut new_s = diff.new_value.clone();
+                                                                        cols[1].add(
+                                                                            egui::TextEdit::multiline(&mut new_s)
+                                                                                .font(egui::TextStyle::Monospace)
+                                                                                .desired_rows(5)
+                                                                                .interactive(false),
+                                                                        );
+                                                                    });
+                                                                });
+                                                            });
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Footer: summary + Cancel / Apply Import
+                let included_count = self.import_review_items.iter().filter(|i| i.include).count();
+                let new_count = self
+                    .import_review_items
+                    .iter()
+                    .filter(|i| i.include && i.mode == ImportTargetMode::CreateNew)
+                    .count();
+                let upd_count = included_count.saturating_sub(new_count);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Ready to apply: {new_count} new profile(s), {upd_count} updated profile(s)"
+                        ))
+                        .size(12.2)
+                        .color(tokens.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let apply_enabled = included_count > 0;
+                        let apply_btn = egui::Button::new(
+                            RichText::new("Apply Import")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if apply_enabled {
+                            tokens.accent
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(apply_enabled, apply_btn).clicked() {
+                            apply_req = true;
+                        }
+                        if ui
+                            .button(RichText::new("Cancel").size(12.8))
+                            .clicked()
+                        {
+                            close_req = true;
+                        }
+                    });
+                });
+            });
+
+        if apply_req {
+            let summary = apply_staged_imports(
+                &self.import_review_items,
+                &mut self.printers,
+                &mut self.filaments,
+                &mut self.processes,
+            );
+            if let Some(idx) = summary.last_printer_idx {
+                self.active_printer = idx;
+                PrinterProfile::save_overrides(&self.printers);
+            }
+            if let Some(idx) = summary.last_filament_idx {
+                self.active_filament = idx;
+                FilamentProfile::save_overrides(&self.filaments);
+            }
+            if let Some(idx) = summary.last_process_idx {
+                self.active_process = idx;
+                ProcessProfile::save_overrides(&self.processes);
+            }
+            self.persist_prefs();
+            self.current_plate_mut().slice_result = None;
+            self.status_message = format!(
+                "Applied {} import: {} printer(s), {} filament(s), {} process(es)",
+                source_label,
+                summary.printers_imported,
+                summary.filaments_imported,
+                summary.processes_imported
+            );
+            self.import_review_open = false;
+            self.import_review_items.clear();
+        } else if close_req {
+            self.import_review_open = false;
+            self.import_review_items.clear();
+        }
+    }
+
+    #[allow(dead_code)]
     fn draw_about_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
         const THIRD_PARTY: &[(&str, &str, &str, &str)] = &[
             ("egui", "0.31.1", "MIT OR Apache-2.0", "Immediate-mode GUI framework"),
@@ -10039,8 +12677,12 @@ mod tests {
         let mut prefs = AppPrefs {
             last_printer: Some(profile_key("Prusa", "CORE One")),
             last_filament: Some(profile_key("Bambu", "PETG HF")),
-            favorite_printers: HashSet::new(),
-            favorite_filaments: HashSet::new(),
+            start_maximized: true,
+            show_start_on_launch: false,
+            ui_theme: Some(UiTheme::ForgeDark),
+            viewport_theme: Some(crate::theme::ViewportTheme::BlueprintSlate),
+            show_build_cage: true,
+            ..AppPrefs::default()
         };
         prefs.favorite_printers.insert(profile_key("Prusa", "CORE One"));
         prefs.favorite_printers.insert(profile_key("Voron", "2.4 R2 350"));
@@ -10056,5 +12698,38 @@ mod tests {
         assert!(parsed.favorite_printers.contains("Voron|2.4 R2 350"));
         assert_eq!(parsed.favorite_filaments.len(), 2);
         assert!(parsed.favorite_filaments.contains("Polymaker|PolyTerra PLA"));
+        assert!(parsed.start_maximized);
+        assert!(!parsed.show_start_on_launch);
+        assert_eq!(parsed.ui_theme, Some(UiTheme::ForgeDark));
+        assert_eq!(parsed.viewport_theme, Some(crate::theme::ViewportTheme::BlueprintSlate));
+        assert!(parsed.show_build_cage);
+    }
+
+    #[test]
+    fn ui_source_has_no_unsupported_egui_glyphs() {
+        // egui's bundled Ubuntu-Light font misses arrows, geometric triangles, checkmarks,
+        // warning signs, and emojis (rendering them as empty squares). Keep UI strings safe.
+        const FORBIDDEN: &[char] = &[
+            '\u{2190}', '\u{2191}', '\u{2192}', '\u{2193}', // arrows
+            '\u{25B2}', '\u{25B6}', '\u{25B8}', '\u{25BC}', '\u{25BE}', '\u{25CB}', // triangles/circle
+            '\u{2605}', '\u{2606}', '\u{26A0}', // stars/warning
+            '\u{2713}', '\u{2714}', '\u{2715}', '\u{2716}', '\u{2717}', // checks/crosses
+        ];
+        let src = include_str!("ui.rs");
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for &ch in FORBIDDEN {
+                assert!(
+                    !line.contains(ch),
+                    "Unsupported egui glyph U+{:04X} found in src/ui.rs line {}: {}",
+                    ch as u32,
+                    idx + 1,
+                    trimmed
+                );
+            }
+        }
     }
 }

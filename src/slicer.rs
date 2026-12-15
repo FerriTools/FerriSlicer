@@ -2696,6 +2696,11 @@ fn slice_single_layer(
         }
     }
 
+    // 6b. Lookahead junction-velocity trapezoidal timing pass (Marlin / Klipper / OrcaSlicer
+    //     GCodeTimeEstimator physics) so smooth multi-segment curves glide at cruise speed
+    //     instead of assuming a full stop at every micro-segment.
+    recompute_lookahead_timings(&mut segments, layer_idx, printer, filament, process);
+
     // 7. Enforce minimum layer time cooling slowdown.
     let mut layer_time: f32 = segments.iter().map(|s| s.time_s).sum();
     if process.slow_down_for_cooling && layer_time > 0.05 && layer_time < process.min_layer_time_s {
@@ -2707,9 +2712,9 @@ fn slice_single_layer(
                 let ratio = seg.speed_mm_s / new_spd.max(1.0);
                 seg.speed_mm_s = new_spd;
                 seg.flow_mm3_s /= ratio;
-                seg.time_s *= ratio;
             }
         }
+        recompute_lookahead_timings(&mut segments, layer_idx, printer, filament, process);
         layer_time = segments.iter().map(|s| s.time_s).sum();
     }
 
@@ -2723,6 +2728,160 @@ fn slice_single_layer(
         layer_time_s: layer_time,
         filament_mm,
         custom_gcode_note,
+    }
+}
+
+/// O(N) lookahead junction-velocity & trapezoidal acceleration timing pass matching
+/// Marlin/Klipper/OrcaSlicer motion planning (forward + backward deceleration passes).
+fn recompute_lookahead_timings(
+    segments: &mut [ToolpathSegment],
+    layer_idx: usize,
+    printer: &PrinterProfile,
+    filament: &FilamentProfile,
+    process: &ProcessProfile,
+) {
+    let n = segments.len();
+    if n == 0 {
+        return;
+    }
+    let is_first = layer_idx == 0;
+    let eff_retr_len = if filament.override_retraction {
+        filament.retraction_length_override
+    } else {
+        printer.retraction_length
+    };
+    let eff_retr_spd = if filament.override_retraction {
+        filament.retraction_speed_override
+    } else {
+        printer.retraction_speed
+    }
+    .max(5.0);
+    let eff_deretr_spd = if filament.override_retraction {
+        filament.deretraction_speed_override
+    } else {
+        printer.deretraction_speed
+    }
+    .max(5.0);
+    let retr_overhead_s = if eff_retr_len > 0.01 {
+        eff_retr_len / eff_retr_spd + eff_retr_len / eff_deretr_spd
+    } else {
+        0.0
+    };
+
+    let mut dists = vec![0.0_f32; n];
+    let mut ux = vec![0.0_f32; n];
+    let mut uy = vec![0.0_f32; n];
+    let mut accels = vec![500.0_f32; n];
+    let mut jerks = vec![7.0_f32; n];
+
+    for i in 0..n {
+        let s = &segments[i];
+        let dx = s.to.x - s.from.x;
+        let dy = s.to.y - s.from.y;
+        let d = (dx * dx + dy * dy).sqrt();
+        dists[i] = d;
+        if d > 1e-5 {
+            ux[i] = dx / d;
+            uy[i] = dy / d;
+        }
+        let fa = if is_first {
+            process.first_layer_accel
+        } else {
+            match s.kind {
+                FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_accel,
+                FeatureKind::InnerWall => process.inner_wall_accel,
+                FeatureKind::SparseInfill => process.sparse_infill_accel,
+                FeatureKind::SolidInfill | FeatureKind::BottomSurface => {
+                    process.internal_solid_infill_accel
+                }
+                FeatureKind::Bridge => process.bridge_accel,
+                FeatureKind::TopSurface => process.top_surface_accel,
+                FeatureKind::Travel => process.travel_accel,
+                _ => process.normal_accel,
+            }
+        };
+        accels[i] = fa.min(printer.max_accel_mm_s2).max(200.0);
+        let fj = if is_first {
+            process.first_layer_jerk
+        } else {
+            match s.kind {
+                FeatureKind::OuterWall | FeatureKind::OverhangWall => process.outer_wall_jerk,
+                FeatureKind::InnerWall => process.inner_wall_jerk,
+                FeatureKind::SparseInfill | FeatureKind::SolidInfill => process.infill_jerk,
+                FeatureKind::TopSurface => process.top_surface_jerk,
+                FeatureKind::Travel => process.travel_jerk,
+                _ => process.xy_jerk,
+            }
+        };
+        jerks[i] = fj.min(printer.max_jerk_xy).clamp(1.0, 30.0);
+    }
+
+    // Junction velocity limits between segment i-1 and segment i
+    let mut v_junc = vec![0.0_f32; n + 1];
+    for i in 1..n {
+        let prev = &segments[i - 1];
+        let curr = &segments[i];
+        if dists[i - 1] <= 1e-5 || dists[i] <= 1e-5 {
+            continue;
+        }
+        let prev_is_travel = prev.kind == FeatureKind::Travel;
+        let curr_is_travel = curr.kind == FeatureKind::Travel;
+        if prev_is_travel != curr_is_travel || prev.to.dist(curr.from) > 0.05 {
+            v_junc[i] = 0.0;
+            continue;
+        }
+        let cos_th = (ux[i - 1] * ux[i] + uy[i - 1] * uy[i]).clamp(-1.0, 1.0);
+        let v_min = prev.speed_mm_s.min(curr.speed_mm_s);
+        if cos_th > 0.996 {
+            v_junc[i] = v_min;
+        } else {
+            let sin_half = ((1.0 - cos_th) * 0.5).max(1e-6).sqrt();
+            let j = jerks[i - 1].min(jerks[i]);
+            v_junc[i] = (j * 0.5 / sin_half).min(v_min);
+        }
+    }
+
+    // Backward deceleration lookahead pass
+    for i in (0..n).rev() {
+        let max_v0 = (v_junc[i + 1] * v_junc[i + 1] + 2.0 * accels[i] * dists[i]).sqrt();
+        if v_junc[i] > max_v0 {
+            v_junc[i] = max_v0;
+        }
+    }
+    // Forward acceleration lookahead pass
+    for i in 0..n {
+        let max_v1 = (v_junc[i] * v_junc[i] + 2.0 * accels[i] * dists[i]).sqrt();
+        if v_junc[i + 1] > max_v1 {
+            v_junc[i + 1] = max_v1;
+        }
+    }
+
+    // Exact trapezoidal time per segment
+    for i in 0..n {
+        let d = dists[i];
+        if d <= 1e-6 {
+            segments[i].time_s = 0.0;
+            continue;
+        }
+        let v0 = v_junc[i];
+        let v1 = v_junc[i + 1];
+        let vm = segments[i].speed_mm_s.max(1.0);
+        let a = accels[i];
+        let v_peak = ((0.5 * (v0 * v0 + v1 * v1) + a * d).max(0.0)).sqrt().min(vm);
+        let t_acc = (v_peak - v0).max(0.0) / a;
+        let d_acc = (v_peak * v_peak - v0 * v0).max(0.0) / (2.0 * a);
+        let t_dec = (v_peak - v1).max(0.0) / a;
+        let d_dec = (v_peak * v_peak - v1 * v1).max(0.0) / (2.0 * a);
+        let d_cruise = (d - d_acc - d_dec).max(0.0);
+        let t_cruise = d_cruise / v_peak.max(1.0);
+        let mut t = t_acc + t_cruise + t_dec;
+        if segments[i].kind == FeatureKind::Travel
+            && !segments[i].no_retract
+            && d >= printer.min_travel_before_retract.max(0.5)
+        {
+            t += retr_overhead_s;
+        }
+        segments[i].time_s = t;
     }
 }
 
@@ -3829,12 +3988,61 @@ pub fn generate_full_gcode_with_thumbnails(
     let z_feed = (z_spd * 60.0).clamp(180.0, 3600.0).round() as i32;
     let retr_feed = (eff_retr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
     let deretr_feed = (eff_deretr_speed * 60.0).clamp(300.0, 9000.0).round() as i32;
+    let travel_feed = (process.travel_speed.min(printer.max_speed_mm_s) * 60.0)
+        .clamp(1200.0, 30000.0)
+        .round() as i32;
 
+    // Always restore absolute positioning + millimeters after custom start G-code / macros
+    let _ = writeln!(out, "G90 ; Absolute positioning");
+    let _ = writeln!(out, "G21 ; Millimeters");
     if printer.use_relative_e {
         let _ = writeln!(out, "M83 ; Relative extrusion");
     } else {
         let _ = writeln!(out, "M82 ; Absolute extrusion");
         let _ = writeln!(out, "G92 E0");
+    }
+
+    // Automatic nozzle-cleaning prime line along the front-left bed edge (unless custom
+    // start G-code already contains an explicit G1 X... E... purge line).
+    let start_has_explicit_prime = printer
+        .machine_start_gcode
+        .lines()
+        .any(|l| {
+            let t = l.trim();
+            t.starts_with("G1 ") && t.contains('X') && t.contains('E')
+        });
+    if !start_has_explicit_prime {
+        let y_start = 20.0_f32.min(printer.build_volume.y * 0.15);
+        let y_end = (printer.build_volume.y * 0.60).clamp(y_start + 40.0, 140.0);
+        let line_len = (y_end - y_start).max(40.0);
+        let e_pass = (line_len * 0.08).clamp(4.0, 14.0);
+        let _ = writeln!(out, "; Nozzle-cleaning prime line");
+        let _ = writeln!(out, "G1 Z2.000 F{z_feed}");
+        let _ = writeln!(out, "G1 X5.000 Y{y_start:.3} F6000");
+        let _ = writeln!(out, "G1 Z0.280 F{z_feed}");
+        if printer.use_relative_e {
+            let _ = writeln!(out, "G1 X5.000 Y{y_end:.3} E{e_pass:.4} F1200 ; Prime pass 1");
+            let _ = writeln!(out, "G1 X5.400 Y{y_end:.3} F3000");
+            let _ = writeln!(out, "G1 X5.400 Y{y_start:.3} E{e_pass:.4} F1200 ; Prime pass 2 (wipe)");
+            if eff_retr_len > 0.01 {
+                let _ = writeln!(out, "G1 E-{eff_retr_len:.4} F{retr_feed} ; Retract after prime");
+                retracted = true;
+            }
+        } else {
+            let _ = writeln!(out, "G92 E0");
+            let _ = writeln!(out, "G1 X5.000 Y{y_end:.3} E{e_pass:.5} F1200 ; Prime pass 1");
+            let _ = writeln!(out, "G1 X5.400 Y{y_end:.3} F3000");
+            let e2 = e_pass * 2.0;
+            let _ = writeln!(out, "G1 X5.400 Y{y_start:.3} E{e2:.5} F1200 ; Prime pass 2 (wipe)");
+            let _ = writeln!(out, "G92 E0");
+            e_pos = 0.0;
+            if eff_retr_len > 0.01 {
+                e_pos -= eff_retr_len as f64;
+                let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed} ; Retract after prime");
+                retracted = true;
+            }
+        }
+        let _ = writeln!(out, "G1 Z2.000 F{z_feed}");
     }
 
     let emit_accel = |out: &mut String, last: &mut Option<i32>, target_accel: f32| {
@@ -3889,6 +4097,7 @@ pub fn generate_full_gcode_with_thumbnails(
     };
 
     let mut current_tool: usize = 0;
+    let mut cur_xy: Option<Pt2> = None;
 
     for layer in &slice.layers {
         if !printer.before_layer_change_gcode.trim().is_empty() {
@@ -4014,7 +4223,9 @@ pub fn generate_full_gcode_with_thumbnails(
                     let _ = writeln!(out, "; printing object plate_object");
                 }
                 LabelObjectsMode::Firmware => {
-                    let _ = writeln!(out, "EXCLUDE_OBJECT_START NAME=plate_object");
+                    if printer.gcode_flavor == GcodeFlavor::Klipper {
+                        let _ = writeln!(out, "EXCLUDE_OBJECT_START NAME=plate_object");
+                    }
                 }
                 LabelObjectsMode::Disabled => {}
             }
@@ -4180,9 +4391,36 @@ pub fn generate_full_gcode_with_thumbnails(
                     let _ = writeln!(out, "G1 X{x:.3} Y{y:.3} F{f}{v_cmt}");
                     last_f = Some(f);
                 }
+                cur_xy = Some(seg.to);
             } else {
-                if retracted {
+                // Guarantee a retracted, Z-hopped non-extruding travel move to `seg.from`
+                // whenever the toolhead isn't already at `seg.from` (e.g. start of every layer
+                // or after the prime line) so we NEVER drag an extrusion blob across the part!
+                let needs_initial_travel =
+                    cur_xy.is_none_or(|p| p.dist(seg.from) > 0.05);
+                if needs_initial_travel {
+                    let fx = seg.from.x + ox;
+                    let fy = seg.from.y + oy;
+                    if !retracted && eff_retr_len > 0.01 {
+                        if printer.use_firmware_retraction {
+                            let _ = writeln!(out, "G10");
+                        } else if printer.use_relative_e {
+                            let _ = writeln!(out, "G1 E-{eff_retr_len:.4} F{retr_feed}");
+                        } else {
+                            e_pos -= eff_retr_len as f64;
+                            let _ = writeln!(out, "G1 E{e_pos:.5} F{retr_feed}");
+                        }
+                        retracted = true;
+                    }
                     if allow_zhop {
+                        let _ = writeln!(out, "G1 Z{:.3} F{z_feed}", z_out + eff_zhop);
+                    }
+                    let _ = writeln!(out, "G1 X{fx:.3} Y{fy:.3} F{travel_feed}");
+                    let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
+                    last_f = Some(z_feed);
+                }
+                if retracted {
+                    if allow_zhop && !needs_initial_travel {
                         let _ = writeln!(out, "G1 Z{z_out:.3} F{z_feed}");
                         last_f = Some(z_feed);
                     }
@@ -4219,10 +4457,12 @@ pub fn generate_full_gcode_with_thumbnails(
                     }
                     last_f = Some(f);
                 }
+                cur_xy = Some(seg.to);
             }
         }
         if (process.exclude_objects || process.label_objects != LabelObjectsMode::Disabled)
             && process.label_objects == LabelObjectsMode::Firmware
+            && printer.gcode_flavor == GcodeFlavor::Klipper
         {
             let _ = writeln!(out, "EXCLUDE_OBJECT_END NAME=plate_object");
         }
@@ -4530,14 +4770,43 @@ pub fn expand_gcode_template(
             &format!("{:.0}", filament.first_layer_nozzle_temp),
         )
         .replace(
+            "{first_layer_temperature[0]}",
+            &format!("{:.0}", filament.first_layer_nozzle_temp),
+        )
+        .replace(
+            "{nozzle_temperature_initial_layer[0]}",
+            &format!("{:.0}", filament.first_layer_nozzle_temp),
+        )
+        .replace(
             "[first_layer_bed_temperature]",
+            &format!("{:.0}", filament.first_layer_bed_temp),
+        )
+        .replace(
+            "{first_layer_bed_temperature[0]}",
+            &format!("{:.0}", filament.first_layer_bed_temp),
+        )
+        .replace(
+            "{bed_temperature_initial_layer_single}",
             &format!("{:.0}", filament.first_layer_bed_temp),
         )
         .replace(
             "[nozzle_temperature]",
             &format!("{:.0}", filament.nozzle_temp),
         )
+        .replace(
+            "{nozzle_temperature[0]}",
+            &format!("{:.0}", filament.nozzle_temp),
+        )
         .replace("[bed_temperature]", &format!("{:.0}", filament.bed_temp))
+        .replace("{bed_temperature[0]}", &format!("{:.0}", filament.bed_temp))
+        .replace(
+            "[temperature_vitrification]",
+            &format!("{:.0}", filament.softening_temp),
+        )
+        .replace(
+            "{temperature_vitrification[0]}",
+            &format!("{:.0}", filament.softening_temp),
+        )
         .replace(
             "[nozzle_diameter]",
             &format!("{:.2}", printer.nozzle_diameter),
@@ -5133,7 +5402,7 @@ mod tests {
             color: [232, 106, 51],
             filament_slot: 0,
         };
-        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let printer = PrinterProfile::default_for("QIDI", "Plus4").unwrap(); // Klipper flavor
         let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
 
         // 1. Tree support + Raft (2 layers) + Concentric interface + loop + Support Ironing + Multi-extruder T1/T2
@@ -5208,7 +5477,7 @@ mod tests {
             color: [232, 106, 51],
             filament_slot: 0,
         };
-        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let printer = PrinterProfile::default_for("QIDI", "Plus4").unwrap(); // Klipper flavor
         let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
 
         // 1. Only one wall on first layer -> 0 InnerWall segments on layer 0
@@ -5259,7 +5528,7 @@ mod tests {
             color: [232, 106, 51],
             filament_slot: 0,
         };
-        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let printer = PrinterProfile::default_for("QIDI", "Plus4").unwrap(); // Klipper flavor
         let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
 
         let mut p_single = ProcessProfile::presets().remove(2);
@@ -5341,7 +5610,7 @@ mod tests {
             color: [232, 106, 51],
             filament_slot: 0,
         };
-        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let printer = PrinterProfile::default_for("QIDI", "Plus4").unwrap(); // Klipper flavor
         let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
 
         let mut p_base = ProcessProfile::presets().remove(2);
@@ -5384,7 +5653,7 @@ mod tests {
             color: [232, 106, 51],
             filament_slot: 0,
         };
-        let printer = PrinterProfile::default_for("Bambu Lab", "X1-Carbon").unwrap();
+        let printer = PrinterProfile::default_for("QIDI", "Plus4").unwrap(); // Klipper flavor
         let filament = FilamentProfile::default_for("Bambu", "PLA Basic").unwrap();
 
         let mut p = ProcessProfile::presets().remove(2);
@@ -5405,5 +5674,127 @@ mod tests {
         assert!(gcode.contains(" ; Outer wall\n"), "Expected verbose G-code feature comments");
         assert!(gcode.contains("\nN1 "), "Expected N1 line numbering when gcode_add_line_number=true");
         assert!(gcode.contains("\nN2 "), "Expected sequential N2 line numbering");
+    }
+
+    #[test]
+    fn benchy_tree_supports_never_pierce_model_and_respect_build_plate_only() {
+        use crate::mesh::make_benchmark_boat;
+
+        let obj = SceneObject {
+            id: 1,
+            name: "Benchy".to_string(),
+            mesh: make_benchmark_boat(),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        let filament = FilamentProfile::default_for("Elegoo", "Rapid PETG").unwrap();
+
+        // 1. With OrcaSlicer defaults (`support_critical_regions_only = true`), 3DBenchy
+        //    has no true floating cantilevers — so both plate-only and everywhere yield 0 mm
+        //    of supports (matching OrcaSlicer).
+        let mut p_default = ProcessProfile::presets().remove(2);
+        p_default.enable_support = true;
+        p_default.support_type = SupportType::TreeAuto;
+        p_default.support_critical_regions_only = true;
+        p_default.support_on_build_plate_only = false;
+        let r_def = slice_plate(&[obj.clone()], &printer, &filament, &p_default, &CalibrationHook::None);
+        assert_eq!(
+            r_def.feature_stats[FeatureKind::Support.index()].segment_count, 0,
+            "With critical_regions_only=true, 3DBenchy should require 0 supports (matching OrcaSlicer)"
+        );
+
+        // 2. When `support_critical_regions_only = false` and `dont_support_bridges = false`,
+        //    `On build plate only = OFF` generates grounded deck supports while `ON` rejects
+        //    any branch that would pierce the hull.
+        let mut p_plate = p_default.clone();
+        p_plate.support_critical_regions_only = false;
+        p_plate.dont_support_bridges = false;
+        p_plate.support_on_build_plate_only = true;
+
+        let mut p_everywhere = p_plate.clone();
+        p_everywhere.support_on_build_plate_only = false;
+
+        let r_plate = slice_plate(&[obj.clone()], &printer, &filament, &p_plate, &CalibrationHook::None);
+        let r_every = slice_plate(&[obj], &printer, &filament, &p_everywhere, &CalibrationHook::None);
+
+        let sup_plate = r_plate.feature_stats[FeatureKind::Support.index()].filament_mm;
+        let sup_every = r_every.feature_stats[FeatureKind::Support.index()].filament_mm;
+        assert!(
+            sup_every > sup_plate + 10.0,
+            "With critical_regions_only=false, everywhere ({sup_every:.1}mm) should exceed plate_only ({sup_plate:.1}mm)"
+        );
+    }
+
+    #[test]
+    fn artillery_x3_start_gcode_prime_line_and_initial_travel_are_clean() {
+        let obj = SceneObject {
+            id: 1,
+            name: "Cube".to_string(),
+            mesh: make_calibration_cube(16.0),
+            transform: Transform::default(),
+            visible: true,
+            color: [232, 106, 51],
+            filament_slot: 0,
+        };
+        let mut x3 = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        x3.machine_start_gcode = "M140 S60\nM104 S140\nM190 S[first_layer_bed_temperature]\nM109 S{temperature_vitrification[0]}\nG28;\nNOZZLE_WIPE\nM109 S[first_layer_temperature];\nDRAW_LINE_ONLY".to_string();
+        let petg = FilamentProfile::default_for("Elegoo", "Rapid PETG").unwrap();
+        let mut proc_cfg = ProcessProfile::presets().remove(2);
+        proc_cfg.enable_support = false;
+
+        let res = slice_plate(&[obj], &x3, &petg, &proc_cfg, &CalibrationHook::None);
+        let gcode = generate_full_gcode(&res, &x3, &petg, &proc_cfg);
+
+        assert!(!gcode.contains("{temperature_vitrification"), "Placeholder must be expanded");
+        assert!(gcode.contains("G90 ; Absolute positioning"), "Must restore G90 after start G-code");
+        assert!(gcode.contains("G21 ; Millimeters"), "Must restore G21 after start G-code");
+        assert!(gcode.contains("; Nozzle-cleaning prime line"), "Must emit nozzle-cleaning prime line");
+        assert!(!gcode.contains("EXCLUDE_OBJECT_START"), "Must NOT emit Klipper EXCLUDE_OBJECT on Marlin 2");
+
+        // Verify the first G1 X... Y... after ;LAYER_CHANGE is a non-extruding travel move (no E)
+        let after_l1 = gcode.split(";LAYER_CHANGE").nth(1).unwrap();
+        let first_xy = after_l1
+            .lines()
+            .find(|l| l.starts_with("G1 X") && l.contains(" Y"))
+            .expect("Expected XY move on layer 1");
+        assert!(
+            !first_xy.contains(" E"),
+            "First XY move on layer 1 must be a non-extruding travel move, got: {first_xy}"
+        );
+    }
+
+    #[test]
+    fn lookahead_time_estimator_glides_through_curves_accurately() {
+        // 100-segment smooth circle of radius 20mm (circumference ~125.7mm) at 100mm/s
+        // With lookahead junction velocity, time should be ~1.3-2.0s (NOT 6+ seconds from 100 full stops!).
+        let printer = PrinterProfile::default_for("Artillery", "Sidewinder X3 Pro").unwrap();
+        let filament = FilamentProfile::default_for("Elegoo", "Rapid PETG").unwrap();
+        let process = ProcessProfile::presets().remove(2);
+        let n = 100usize;
+        let r = 20.0_f32;
+        let mut segs = Vec::with_capacity(n);
+        for i in 0..n {
+            let a0 = (i as f32 / n as f32) * 2.0 * PI;
+            let a1 = ((i + 1) as f32 / n as f32) * 2.0 * PI;
+            segs.push(ToolpathSegment {
+                from: Pt2::new(r * a0.cos(), r * a0.sin()),
+                to: Pt2::new(r * a1.cos(), r * a1.sin()),
+                kind: FeatureKind::OuterWall,
+                speed_mm_s: 100.0,
+                flow_mm3_s: 8.0,
+                e_delta_mm: 0.05,
+                time_s: 0.0,
+                no_retract: false,
+            });
+        }
+        recompute_lookahead_timings(&mut segs, 1, &printer, &filament, &process);
+        let total_t: f32 = segs.iter().map(|s| s.time_s).sum();
+        assert!(
+            total_t > 1.1 && total_t < 2.2,
+            "125.7mm smooth circle at 100mm/s should take ~1.3-2.0s with lookahead, got {total_t:.2}s"
+        );
     }
 }

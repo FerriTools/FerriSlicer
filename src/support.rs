@@ -285,14 +285,21 @@ impl SupportPlan {
                             oh_z[idx] = f32::INFINITY;
                             continue;
                         }
-                        // For critical-regions-only mode, if the point is within one printable
-                        // overlap step of the previous layer wall, skip gentle lip overhangs.
+                        // For critical-regions-only mode, OrcaSlicer skips shallow lip/eave
+                        // overhangs attached directly to a supporting wall (like a ~1 mm roof eave),
+                        // reserving supports for true floating islands and deep cantilevers.
                         if process.support_critical_regions_only {
+                            let crit_probe = (process.line_width * 3.5).max(cell_size * 0.95).max(probe);
+                            let diag_probe = crit_probe * std::f32::consts::FRAC_1_SQRT_2;
                             let near_wall = [
-                                Pt2::new(cx + probe, cy),
-                                Pt2::new(cx - probe, cy),
-                                Pt2::new(cx, cy + probe),
-                                Pt2::new(cx, cy - probe),
+                                Pt2::new(cx + crit_probe, cy),
+                                Pt2::new(cx - crit_probe, cy),
+                                Pt2::new(cx, cy + crit_probe),
+                                Pt2::new(cx, cy - crit_probe),
+                                Pt2::new(cx + diag_probe, cy + diag_probe),
+                                Pt2::new(cx - diag_probe, cy + diag_probe),
+                                Pt2::new(cx + diag_probe, cy - diag_probe),
+                                Pt2::new(cx - diag_probe, cy - diag_probe),
                             ]
                             .iter()
                             .any(|&p| point_in_contours(p, below));
@@ -372,32 +379,40 @@ impl SupportPlan {
                     continue;
                 }
 
-                // Bridge detection: if both ends along the shorter span are anchored on the layer
-                // immediately below and the clear span <= max_bridge_length, treat as a self-supporting bridge.
-                if process.dont_support_bridges {
+                // Bridge / Arch detection:
+                // - When `dont_support_bridges` is enabled, skip overhangs anchored on both
+                //   opposite sides along the shorter span within `max_bridge_length`.
+                // - When `support_critical_regions_only` is enabled, OrcaSlicer restricts supports
+                //   to true floating islands / sharp cantilevers and skips self-supporting arches
+                //   & window openings anchored on both opposite sides.
+                if process.dont_support_bridges || process.support_critical_regions_only {
                     let min_span = span_x.min(span_y);
-                    if min_span <= max_bridge {
+                    let span_limit = if process.support_critical_regions_only {
+                        max_bridge.max(20.0)
+                    } else {
+                        max_bridge
+                    };
+                    if min_span <= span_limit {
                         let below_z = (avg_z - lh * 1.5).max(lh * 0.5);
                         let is_bridged = if let Some(below) = contours_at(below_z) {
-                            let pad_probe = cell_size * 1.25;
-                            let x_anchored =
-                                point_in_contours(Pt2::new(ix_min - pad_probe, island_cy), below)
-                                    && point_in_contours(
-                                        Pt2::new(ix_max + pad_probe, island_cy),
+                            let anchored_side = |px: f32, py: f32, dx: f32, dy: f32| -> bool {
+                                [0.75_f32, 1.5, 2.25].iter().any(|&m| {
+                                    point_in_contours(
+                                        Pt2::new(px + dx * cell_size * m, py + dy * cell_size * m),
                                         below,
-                                    );
-                            let y_anchored =
-                                point_in_contours(Pt2::new(island_cx, iy_min - pad_probe), below)
-                                    && point_in_contours(
-                                        Pt2::new(island_cx, iy_max + pad_probe),
-                                        below,
-                                    );
-                            (span_x <= max_bridge && x_anchored)
-                                || (span_y <= max_bridge && y_anchored)
+                                    )
+                                })
+                            };
+                            let x_anchored = anchored_side(ix_min, island_cy, -1.0, 0.0)
+                                && anchored_side(ix_max, island_cy, 1.0, 0.0);
+                            let y_anchored = anchored_side(island_cx, iy_min, 0.0, -1.0)
+                                && anchored_side(island_cx, iy_max, 0.0, 1.0);
+                            (span_x <= span_limit && x_anchored)
+                                || (span_y <= span_limit && y_anchored)
                         } else {
                             // Fallback without layer contours: check if island is enclosed inside model XY bounds
                             // with a short span typical of internal bridges/windows.
-                            min_span <= max_bridge * 0.75
+                            min_span <= span_limit * 0.75
                                 && ix_min > bounds.min.x + 2.0
                                 && ix_max < bounds.max.x - 2.0
                                 && iy_min > bounds.min.y + 2.0
@@ -611,16 +626,21 @@ impl SupportPlan {
                     (1.0, 0.0)
                 };
 
-                let step_z = 2.0_f32;
-                let n_steps = ((min_top / step_z).ceil() as usize).clamp(2, 160);
+                let step_z = 1.0_f32;
+                let n_steps = ((min_top / step_z).ceil() as usize).clamp(2, 240);
                 let mut waypoints_desc: Vec<(f32, f32, f32)> = Vec::with_capacity(n_steps + 1);
                 let mut cur_x = tip_x;
                 let mut cur_y = tip_y;
                 let mut prev_z = min_top;
                 waypoints_desc.push((cur_x, cur_y, min_top));
 
+                // 12 escape angles around 360°, ordered outward-first
+                const ESCAPE_ANGLES: [f32; 12] = [
+                    0.0, 0.52, -0.52, 1.05, -1.05, 1.57, -1.57, 2.09, -2.09, 2.62, -2.62, std::f32::consts::PI,
+                ];
+
                 let mut actual_bot_z = 0.0_f32;
-                let mut blocked_plate_only = false;
+                let mut pierced_model = false;
                 for s in 1..=n_steps {
                     let frac = s as f32 / n_steps as f32;
                     let z_here = (min_top * (1.0 - frac)).max(0.0);
@@ -628,9 +648,9 @@ impl SupportPlan {
                     let max_shift = dz * max_angle_tan;
                     let r_here = cluster_tip_r + (final_base_r - cluster_tip_r) * frac;
 
-                    // When allowed to rest on model geometry, check BEFORE horizontal collision
-                    // dodging whether we are crossing an upward-facing surface directly below
-                    // `(cur_x, cur_y)`. If so, land cleanly on that surface and stop descending.
+                    // When allowed to rest on model geometry (`!support_on_build_plate_only`),
+                    // check BEFORE horizontal dodging whether we are crossing an upward-facing
+                    // model surface directly below `(cur_x, cur_y)`. If so, land cleanly there!
                     if !process.support_on_build_plate_only {
                         let surf_z = surface_z_below(cur_x, cur_y, prev_z);
                         if surf_z > lh * 1.5 && z_here <= surf_z + bot_gap {
@@ -642,40 +662,93 @@ impl SupportPlan {
                     }
 
                     if let Some(layer_c) = contours_at(z_here) {
-                        let check_r = r_here + xy_clear;
-                        let collides = |px: f32, py: f32| -> bool {
+                        let check_r = (r_here * 0.85 + xy_clear).max(0.6);
+                        let diag = check_r * std::f32::consts::FRAC_1_SQRT_2;
+                        let center_in_model = |px: f32, py: f32| -> bool {
                             point_in_contours(Pt2::new(px, py), layer_c)
+                        };
+                        let collides = |px: f32, py: f32| -> bool {
+                            center_in_model(px, py)
                                 || point_in_contours(Pt2::new(px + check_r, py), layer_c)
                                 || point_in_contours(Pt2::new(px - check_r, py), layer_c)
                                 || point_in_contours(Pt2::new(px, py + check_r), layer_c)
                                 || point_in_contours(Pt2::new(px, py - check_r), layer_c)
+                                || point_in_contours(Pt2::new(px + diag, py + diag), layer_c)
+                                || point_in_contours(Pt2::new(px - diag, py + diag), layer_c)
+                                || point_in_contours(Pt2::new(px + diag, py - diag), layer_c)
+                                || point_in_contours(Pt2::new(px - diag, py - diag), layer_c)
                         };
+
+                        // If `!support_on_build_plate_only` and the branch center entered solid
+                        // model geometry, ONLY land if there is an actual upward-facing surface
+                        // directly underneath `(cur_x, cur_y)` — never invent a mid-air landing
+                        // beside a vertical wall!
+                        if !process.support_on_build_plate_only && center_in_model(cur_x, cur_y) {
+                            let surf_z = surface_z_below(cur_x, cur_y, prev_z + lh);
+                            if surf_z > lh * 1.5 {
+                                let land_z = (surf_z + bot_gap).min(prev_z);
+                                waypoints_desc.push((cur_x, cur_y, land_z));
+                                actual_bot_z = land_z;
+                                break;
+                            }
+                        }
 
                         if collides(cur_x, cur_y) {
                             let mut moved = false;
-                            for &ang_off in &[0.0_f32, 0.6, -0.6, 1.2, -1.2] {
-                                let ca = ang_off.cos();
-                                let sa = ang_off.sin();
-                                let dx = ux * ca - uy * sa;
-                                let dy = ux * sa + uy * ca;
-                                let cand_x = cur_x + dx * max_shift;
-                                let cand_y = cur_y + dy * max_shift;
-                                if !collides(cand_x, cand_y) {
-                                    cur_x = cand_x;
-                                    cur_y = cand_y;
-                                    moved = true;
-                                    break;
+                            // Try 12 directions at 0.5x and 1.0x max_shift to stay completely clear
+                            'escape: for &shift_scale in &[0.6_f32, 1.0_f32] {
+                                let shift = max_shift * shift_scale;
+                                for &ang_off in &ESCAPE_ANGLES {
+                                    let ca = ang_off.cos();
+                                    let sa = ang_off.sin();
+                                    let dx = ux * ca - uy * sa;
+                                    let dy = ux * sa + uy * ca;
+                                    let cand_x = cur_x + dx * shift;
+                                    let cand_y = cur_y + dy * shift;
+                                    if !collides(cand_x, cand_y) {
+                                        cur_x = cand_x;
+                                        cur_y = cand_y;
+                                        moved = true;
+                                        break 'escape;
+                                    }
                                 }
                             }
                             if !moved {
-                                cur_x += ux * max_shift;
-                                cur_y += uy * max_shift;
-                                if z_here <= step_z && collides(cur_x, cur_y) {
-                                    blocked_plate_only = true;
+                                // Fallback: try to at least keep the center outside the model
+                                let mut center_clear = false;
+                                for &ang_off in &ESCAPE_ANGLES {
+                                    let ca = ang_off.cos();
+                                    let sa = ang_off.sin();
+                                    let cand_x = cur_x + (ux * ca - uy * sa) * max_shift;
+                                    let cand_y = cur_y + (ux * sa + uy * ca) * max_shift;
+                                    if !center_in_model(cand_x, cand_y) {
+                                        cur_x = cand_x;
+                                        cur_y = cand_y;
+                                        center_clear = true;
+                                        break;
+                                    }
+                                }
+                                if !center_clear {
+                                    if !process.support_on_build_plate_only {
+                                        // Only land if there is a real upward-facing model surface
+                                        // directly underneath `(cur_x, cur_y)` (never float beside a vertical wall).
+                                        let surf_z = surface_z_below(cur_x, cur_y, prev_z + lh);
+                                        if surf_z > lh * 1.5 {
+                                            let land_z = (surf_z + bot_gap).min(prev_z);
+                                            if min_top - land_z >= lh * 1.5 {
+                                                waypoints_desc.push((cur_x, cur_y, land_z));
+                                                actual_bot_z = land_z;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // Cannot route without piercing the model -> reject branch!
+                                    pierced_model = true;
+                                    break;
                                 }
                             }
                         } else if is_organic_style {
-                            let gentle = (max_shift * 0.15).min(0.6);
+                            let gentle = (max_shift * 0.15).min(0.5);
                             let cand_x = cur_x + ux * gentle;
                             let cand_y = cur_y + uy * gentle;
                             if !collides(cand_x, cand_y) {
@@ -684,8 +757,8 @@ impl SupportPlan {
                             }
                         }
                     } else if is_organic_style {
-                        cur_x += ux * (max_shift * 0.25).min(0.8);
-                        cur_y += uy * (max_shift * 0.25).min(0.8);
+                        cur_x += ux * (max_shift * 0.25).min(0.6);
+                        cur_y += uy * (max_shift * 0.25).min(0.6);
                     }
 
                     // Re-check surface after horizontal dodging so a branch that stepped onto
@@ -704,7 +777,7 @@ impl SupportPlan {
                     prev_z = z_here;
                 }
 
-                if process.support_on_build_plate_only && blocked_plate_only {
+                if pierced_model {
                     continue;
                 }
                 if min_top - actual_bot_z < lh * 1.5 {
