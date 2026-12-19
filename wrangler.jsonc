@@ -1,0 +1,13 @@
+{
+  "name": "ferrislicer",
+  "compatibility_date": "2026-12-19",
+  "assets": {
+    "directory": "./landing"
+  },
+  "routes": [
+    {
+      "pattern": "slicer.ferritools.dev",
+      "custom_domain": true
+    }
+  ]
+}
