@@ -362,15 +362,6 @@ fn main() {
 
     let native_options = eframe::NativeOptions {
         viewport,
-        #[cfg(target_os = "macos")]
-        event_loop_builder: if is_screenshot {
-            Some(Box::new(|builder| {
-                use winit::platform::macos::EventLoopBuilderExtMacOS;
-                builder.with_activate_ignoring_other_apps(false);
-            }))
-        } else {
-            None
-        },
         ..Default::default()
     };
 

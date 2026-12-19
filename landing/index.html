@@ -166,15 +166,15 @@
 
           <article class="bento-card bento-wide reveal">
             <div class="card-icon">🎯</div>
-            <h3 data-i18n="feat.f5.title">Suite de calibración, G-code nativo y 90+ parámetros</h3>
+            <h3 data-i18n="feat.f5.title">Suite de calibración, proyectos .3MF y 140+ parámetros</h3>
             <p data-i18n-html="feat.f5.desc">
-              Genera torres de temperatura, flujo, Pressure Advance, retracción y velocidad volumétrica. Exporta G-code con <strong>miniaturas PNG incrustadas</strong>, G-code personalizado de inicio/fin/primera capa, favoritos y <strong>Reset</strong> por material.
+              Genera torres de temperatura, flujo, Pressure Advance, retracción y velocidad volumétrica. Guarda proyectos <strong>.3MF</strong> completos, importa perfiles de <strong>OrcaSlicer / PrusaSlicer / Bambu Studio</strong> con selección por parámetro y exporta G-code con <strong>miniaturas PNG / ColPic v3</strong> y estimación lookahead.
             </p>
             <ul class="pill-list">
               <li>Arachne &amp; Scarf Seam</li>
-              <li>Gyroid / Cubic / Honeycomb</li>
+              <li>Orca / Prusa / Bambu Import</li>
+              <li>.3MF Projects &amp; MCP</li>
               <li>Klipper • Marlin • Bambu</li>
-              <li data-i18n="feat.f5.p4">Reglas laterales en mm</li>
             </ul>
           </article>
         </div>
@@ -226,8 +226,8 @@
               <img src="assets/shot-light.png" alt="FerriSlicer Light Theme" loading="lazy" width="1792" height="1120">
             </button>
             <figcaption>
-              <strong data-i18n="gal.g3.title">Tema Claro y Oscuro desacoplados</strong>
-              <span data-i18n="gal.g3.desc">Cambia entre Solid Dark y Solid Light o personaliza el fondo del visor 3D independientemente de la interfaz.</span>
+              <strong data-i18n="gal.g3.title">Temas Forge Dark, Solid Dark y Claro desacoplados</strong>
+              <span data-i18n="gal.g3.desc">Alterna entre Forge Dark, Solid Dark y Drafting Light o personaliza el fondo del visor 3D independientemente de la interfaz.</span>
             </figcaption>
           </figure>
         </div>
@@ -247,7 +247,7 @@
             <div data-i18n="perf.c1">✓ Carga segura de STL (binario y ASCII), 3MF y OBJ con comprobación de límites</div>
             <div data-i18n="perf.c2">✓ Reparación automática de normales y apoyo a cama Z = 0</div>
             <div data-i18n-html="perf.c3">✓ Física de extrusión con sección redondeada <code>(w + (π/4 − 1)·h)·h</code></div>
-            <div data-i18n="perf.c4">✓ Binario nativo ligero para Linux, Windows y macOS</div>
+            <div data-i18n="perf.c4">✓ Binario nativo ligero para Linux, Windows y macOS (Apple Silicon)</div>
           </div>
         </div>
 
@@ -288,7 +288,7 @@
         <div class="section-head reveal">
           <span class="section-tag" data-i18n="eco.tag">Bases de datos integradas</span>
           <h2 data-i18n="eco.title">114 impresoras y 155 materiales listos para usar</h2>
-          <p data-i18n="eco.sub">Explora una muestra interactiva del catálogo integrado en FerriSlicer (con buscador fijo en los desplegables, favoritos persistentes y botón de Reset de fábrica por material).</p>
+          <p data-i18n="eco.sub">Explora una muestra interactiva del catálogo integrado en FerriSlicer (con gestor Maestro-Detalle en Ajustes, favoritos persistentes, duplicado/reset e importación selectiva desde OrcaSlicer, Bambu Studio y PrusaSlicer).</p>
         </div>
 
         <div class="explorer-box reveal">
@@ -311,7 +311,7 @@
     <section id="empezar" class="section">
       <div class="container cta-panel reveal">
         <div>
-          <span class="section-tag" data-i18n="start.tag">Linux (AppImage, DEB, RPM, Arch) • Windows • macOS</span>
+          <span class="section-tag" data-i18n="start.tag">Linux (AppImage, DEB, RPM, Arch) • Windows • macOS (Apple Silicon)</span>
           <h2 data-i18n="start.title">Empieza a laminar con FerriSlicer hoy</h2>
           <p data-i18n="start.desc">Descarga el paquete para tu sistema desde GitHub Releases o compílalo directamente desde el código fuente.</p>
           <div class="start-actions">
